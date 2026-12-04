@@ -3,6 +3,7 @@ import time
 import numpy as np
 import tensorflow as tf
 from tensorflow.keras.callbacks import Callback
+from a2e.layer.cross_attention import MASKED_SCORE
 
 class EpochTracker(Callback):
     """Custom callback to track cumulative epochs"""
@@ -110,7 +111,7 @@ class TrainingMonitor(Callback):
         - `grad_share_outside_top{k}`: sum_{j not in top-k} |dL/ds_j| / sum_j |dL/ds_j|
         - `weight_share_outside_top{k}`: sum_{j not in top-k} w_j
       Both are means over the probe samples. They show how much of the learning signal training with top-k
-      retrieval would discard.
+      retrieval would discard. Archive windows with missing values are masked as in training.
 
     Runs first in on_epoch_end, before EarlyStopping may restore weights.
     """
@@ -141,8 +142,10 @@ class TrainingMonitor(Callback):
 
     def probe(self):
         """Gradient and weight share outside the top-k on the probe batch."""
-        z_c, z_h, y_h = self.model.encode(self.probe_inputs)
+        z_c, z_h, y_h, m_h = self.model.encode(self.probe_inputs)
         s = self.model.cross_attention.scores(z_c, z_h)                  # (batch, n_archive)
+        if m_h is not None:
+            s = tf.where(m_h, s, tf.constant(MASKED_SCORE, dtype=s.dtype))
         with tf.GradientTape() as tape:
             tape.watch(s)
             w = tf.nn.softmax(s)

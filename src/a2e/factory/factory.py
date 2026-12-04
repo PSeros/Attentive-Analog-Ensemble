@@ -28,25 +28,29 @@ INPUT_SHAPE_CONFIGS: Dict[str, Callable[[ModelConfig], List[tuple]]] = {
     "MiniA2E": lambda cfg: [
         (None, cfg.seq_len, cfg.d_vars),  # current forecasts
         (None, cfg.lookback, cfg.d_vars),  # historical forecasts
-        (None, cfg.lookback, 1)  # historical observations
+        (None, cfg.lookback, 1),  # historical observations
+        (None, cfg.lookback),  # archive mask
     ]
     ,
     "A2E": lambda cfg: [
             (None, cfg.seq_len, cfg.d_vars),          # current forecasts
             (None, cfg.lookback, cfg.d_vars),         # historical forecasts
-            (None, cfg.lookback, 1)                   # historical observations
+            (None, cfg.lookback, 1),                  # historical observations
+            (None, cfg.lookback),                     # archive mask
         ]
     ,
     "CA2E": lambda cfg: [
         (None, cfg.seq_len, cfg.d_vars),              # current forecasts
         (None, cfg.lookback, cfg.d_vars),             # historical forecasts
         (None, cfg.lookback, 1),                      # historical observations
-        (None,)                                       # location
+        (None,),                                      # location
+        (None, cfg.lookback),                         # archive mask
     ],
     "SA2E": lambda cfg: [
         (None, cfg.seq_len, cfg.d_loc, cfg.d_vars),   # current forecasts
         (None, cfg.lookback, cfg.d_loc, cfg.d_vars),  # historical forecasts
-        (None, cfg.lookback, 1)                       # historical observations
+        (None, cfg.lookback, 1),                      # historical observations
+        (None, cfg.lookback),                         # archive mask
     ]
 }
 

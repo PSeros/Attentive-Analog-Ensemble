@@ -35,7 +35,7 @@ class A2EPipeline(BaseTrainingPipeline):
         )
 
     def _extract_sample(self, f_data, a_data, i):
-        """Sliding window sample i for training A2E."""
+        """Sliding window sample i for training A2E: inputs (x_t, x_h, y_h, m_h), target y_t."""
         i = tf.cast(i, tf.int32)
         # Archive: the forecasts are shifted by `foresight` against the values, so that the window ending in
         # row r carries a_data[r - foresight], the value at its target time (same convention as y_t below).
@@ -48,4 +48,5 @@ class A2EPipeline(BaseTrainingPipeline):
         x_t = f_data[start + 1: end + 1]
 
         y_t = a_data[end - self.config.foresight]
-        return (x_t, x_h, y_h), y_t
+        m_h = self._archive_mask(i)  # usable archive windows (missing values)
+        return (x_t, x_h, y_h, m_h), y_t

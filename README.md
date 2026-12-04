@@ -197,6 +197,15 @@ model, history = api.train(
 )
 ```
 
+### Missing values
+
+Forecasts and observations may contain gaps, marked as NaN. A window counts as complete if the rows that determine its embedding have no missing value.
+
+- **Training:** The pipelines use only samples with a complete query window and an observed target. Every sample carries an archive mask, and the cross-attention gives masked archive windows the weight 0.
+- **Evaluation:** `a2e.io.evaluation_split` marks the usable queries and archive windows (`query_valid`, `archive_valid`). AnEn never selects incomplete analogs.
+
+Without missing values, all masks are true and the results are unchanged.
+
 ## Evaluation
 
 The framework supports evaluation with:

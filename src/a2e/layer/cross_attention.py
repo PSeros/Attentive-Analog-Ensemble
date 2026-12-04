@@ -12,6 +12,21 @@ SIMILARITY_METRICS = {
 # Bounded similarities, scaled by the learned temperature g
 TEMPERATURE_METRICS = ["cosine_similarity", "pearson_correlation"]
 
+# Logit of masked archive windows (missing values): their softmax weight underflows to 0 and they get no gradient.
+# A finite value keeps the softmax finite if all windows of a sample are masked.
+MASKED_SCORE = -1e9
+
+
+def align_archive_mask(m_h, seq_len):
+    """
+    Archive mask aligned with the keys: m_h (batch, lookback) -> bool (batch, lookback - seq_len + 1), like
+    y_h[:, seq_len - 1:]. None stays None (all archive windows usable).
+    """
+    if m_h is None:
+        return None
+    return tf.cast(m_h, tf.bool)[:, seq_len - 1:]
+
+
 # Parametrizations of g, one trainable weight each (ModelConfig.g_param):
 #   "g":   scores = g · s, g starts at g_0 (submitted models)
 #   "tau": scores = s / τ, τ = 1/g starts at 1/g_0
@@ -116,17 +131,22 @@ class CrossAttention(tf.keras.layers.Layer):
                 similarity = tf.multiply(similarity, self.g) # Scales the similarity
         return similarity
 
-    def call(self, query, keys, values, k=False):
+    def call(self, query, keys, values, k=False, key_mask=None):
         """
         Args:
             query: Query Tensor of shape (batch_size, 1, d_model)
             keys: Key Tensor of shape (batch_size, lookback, d_model)
             values: Value Tensor of shape (batch_size, lookback, 1)
+            key_mask: Optional bool Tensor of shape (batch_size, lookback), False for archive windows with missing
+                values. Their logits are set to MASKED_SCORE before top-k and softmax, so their weight is 0.
 
         Returns:
             attention_scores: The computed attention-scores of shape (batch_size, lookback) or (batch_size, k)
         """
         similarity = self.scores(query, keys)                       # shape (batch, lookback)
+        if key_mask is not None:
+            similarity = tf.where(tf.cast(key_mask, tf.bool), similarity,
+                                  tf.constant(MASKED_SCORE, dtype=similarity.dtype))
 
         if k:
             similarity, indices = tf.math.top_k(similarity, k=k)    # shape (batch, k)

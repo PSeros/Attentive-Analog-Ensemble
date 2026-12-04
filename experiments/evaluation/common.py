@@ -5,6 +5,9 @@ Shared steps of the evaluation scripts.
 - Ensembles: A2E/CA2E/SA2E via a2e.io.build_features, a2e.io.evaluation_split, Api.embed and Api.retrieve
   (softmax top-k, k = 100); AnEn (window t ± 1, k = 100, predictor weights 1) with the same queries and the same
   archive end via a2e.io.anen_inputs.
+- Missing values: archive windows with missing values are removed from the archive (split.archive_valid). All
+  methods are scored on the same queries, those of Data.evaluation_valid. Without missing values, all queries and
+  archive windows are used.
 - Scores per sample (bias, CRPS, SCRPS, ensemble mean, randomized PIT) and their means; RMSE is the RMSE of the
   ensemble mean, sqrt(mean((sum_i w_i x_i - y)^2)).
 - Output: per-sample npz files (evaluation/<model type>/per_sample/<name>.npz) and the metric CSVs.
@@ -31,6 +34,11 @@ METRICS = ["Bias", "RMSE", "CRPS", "SCRPS"]
 ANEN = SimpleNamespace(seq_len=3, foresight=1, time_to_target=2, d_vars=2)
 ANEN_NO_OBS = SimpleNamespace(seq_len=3, foresight=1, time_to_target=2, d_vars=1)
 
+# Common queries of all methods (Data.evaluation_valid): longest window of the evaluated models (seq_len and
+# receptive field 76 of A2E, CA2E and SA2E), at the location and its SA2E neighbours
+EVALUATION_WINDOW = SimpleNamespace(seq_len=76, foresight=1, time_to_target=2, d_vars=2)
+EVALUATION_D_LOC = 6
+
 
 def location_range(n_locations: int):
     """Locations from the optional command line arguments `first last` (end exclusive), default all."""
@@ -50,6 +58,7 @@ class Data:
         )
         self.time_index = self.loader.time_index
         self.n_locations = self.forecasts.shape[1]
+        self.complete = bool(np.isfinite(self.forecasts).all() and np.isfinite(self.observations).all())
         self._nearest = {}
 
     @property
@@ -60,6 +69,32 @@ class Data:
         if d_loc not in self._nearest:
             self._nearest[d_loc] = self.loader.find_nearest_locations(d_loc - 1)
         return self._nearest[d_loc]
+
+    def evaluation_valid(self, location: int, test_size: Optional[int] = None,
+                         end: Optional[int] = None) -> np.ndarray:
+        """
+        Queries of the split (`test_size`, `end`) that every method can evaluate, bool, shape (n_queries,): target
+        observed and no missing forecast or observation in the EVALUATION_WINDOW.seq_len rows of the query window, at
+        the location and its EVALUATION_D_LOC - 1 nearest neighbours. These rows contain the inputs of all models
+        and baselines (x_t, y_{t-2} and the PeEn members), so all methods are scored on the same samples.
+        """
+        n_queries = test_size or self.test_size
+        if self.complete:
+            return np.ones(n_queries, dtype=bool)
+        neighbours = self.nearest_locations(EVALUATION_D_LOC)[location]
+        features, targets = a2e.io.build_features(self.forecasts[:, neighbours], self.observations[:, neighbours],
+                                                  EVALUATION_WINDOW, target_location=0)
+        return a2e.io.evaluation_split(features, targets, EVALUATION_WINDOW, n_queries, end=end).query_valid
+
+    def evaluated_queries(self, location: int, split: a2e.io.EvaluationSplit, test_size: Optional[int] = None,
+                          end: Optional[int] = None) -> np.ndarray:
+        """Positions of the common queries (evaluation_valid) in `split`; ValueError if one is not usable there."""
+        common = self.evaluation_valid(location, test_size, end)
+        if not np.all(split.query_valid[common]):
+            raise ValueError(f"Location {location}: {np.sum(~split.query_valid[common])} common queries are not "
+                             f"usable for this method; its window or locations exceed EVALUATION_WINDOW and "
+                             f"EVALUATION_D_LOC.")
+        return np.flatnonzero(common)
 
     def inputs(self, config, location: int):
         """
@@ -102,10 +137,15 @@ class Ensemble:
     values: tf.Tensor      # (n_samples, k)
     weights: tf.Tensor     # (n_samples, k)
     split: a2e.io.EvaluationSplit
+    queries: np.ndarray    # positions of the evaluated queries in the split (Data.evaluated_queries)
 
     @property
     def y_t(self):
-        return self.split.y_t
+        return tf.gather(self.split.y_t, self.queries)
+
+    @property
+    def target_index(self) -> np.ndarray:
+        return self.split.target_index[self.queries]
 
 
 class ModelEnsembles:
@@ -135,10 +175,15 @@ class ModelEnsembles:
         config = api.config
         features, targets = self.data.inputs(config, location)
         split = a2e.io.evaluation_split(features, targets, config, test_size or self.data.test_size, end=end)
+        queries = self.data.evaluated_queries(location, split, test_size, end)
         embeddings = api.embed(features, verbose=False,
                                location=location if self.spec.model_type == "CA2E" else None)
-        values, weights = api.retrieve(embeddings[split.query], embeddings[split.archive], split.y_h, k=K)
-        return Ensemble(values, weights, split)
+        # Common queries; archive without windows with missing values
+        query = tf.gather(embeddings[split.query], queries)
+        archive = tf.boolean_mask(embeddings[split.archive], split.archive_valid)
+        y_h = tf.boolean_mask(split.y_h, split.archive_valid)
+        values, weights = api.retrieve(query, archive, y_h, k=K)
+        return Ensemble(values, weights, split, queries)
 
 
 def anen_ensemble(data: Data, location: int, observation_inputs: bool = True,
@@ -148,12 +193,13 @@ def anen_ensemble(data: Data, location: int, observation_inputs: bool = True,
     features, targets = a2e.io.build_features(data.forecasts[:, location], data.observations[:, location], settings,
                                               observation_inputs=observation_inputs)
     split = a2e.io.evaluation_split(features, targets, settings, test_size or data.test_size, end=end)
+    queries = data.evaluated_queries(location, split, test_size, end)
     inputs = a2e.io.anen_inputs(features, targets, split, temporal_window=settings.foresight)
     model = a2e.model.AnEn(n_analogs=K, temporal_window=settings.foresight)
     model.build(tuple(x.shape for x in inputs))
-    values = model(inputs)
+    values = tf.gather(model(inputs), queries)  # AnEn skips archive windows with missing values itself
     weights = tf.ones(values.shape) / values.shape[-1]
-    return Ensemble(values, weights, split)
+    return Ensemble(values, weights, split, queries)
 
 
 def scores(ensemble: Ensemble, pit_seed: int) -> Dict[str, np.ndarray]:
@@ -186,7 +232,7 @@ def save_per_sample(model_type: str, name: str, data: Data, ensemble: Ensemble,
     """evaluation/<model type>/per_sample/<name>.npz with time (target time, UTC), y, ens_mean, bias, crps, scrps, pit."""
     path = EVALUATION_DIR / model_type / "per_sample" / f"{name}.npz"
     path.parent.mkdir(parents=True, exist_ok=True)
-    time = data.time_index[ensemble.split.target_index].tz_localize(None).values.astype("datetime64[s]")
+    time = data.time_index[ensemble.target_index].tz_localize(None).values.astype("datetime64[s]")
     np.savez(path, time=time, **sample_scores)
     return path
 

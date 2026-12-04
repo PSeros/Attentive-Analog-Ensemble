@@ -26,9 +26,8 @@ for model_type in ["A2E", "CA2E", "SA2E"]:
     ensembles[model_type] = ModelEnsembles(ModelSpec(model_type), data)(location)
 
 # Common y and NWP forecast for the target times (identical queries for all models)
-split = ensembles["A2E"].split
-y_t = split.y_t.numpy()
-x_t = data.forecasts[split.target_index, location, 0]
+y_t = ensembles["A2E"].y_t.numpy()
+x_t = data.forecasts[ensembles["A2E"].target_index, location, 0]
 
 if plot_window is None:
     window = slice(None)

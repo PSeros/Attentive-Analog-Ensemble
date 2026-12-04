@@ -90,8 +90,9 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         pipeline = a2e.pipeline.A2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
         dataset = pipeline._create_dataset(features, targets)
         for i in (0, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h), y_t = sample(dataset, i)
+            (x_t, x_h, y_h, m_h), y_t = sample(dataset, i)
             self.check_sample(x_t, x_h, y_h, y_t)
+            self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
 
     def test_ca2e_pipeline(self):
         n_locations = 3
@@ -101,7 +102,8 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         pipeline = a2e.pipeline.CA2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
         dataset = pipeline._create_dataset(features, targets)
         for i in (0, 1, 2, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h, loc), y_t = sample(dataset, i)
+            (x_t, x_h, y_h, loc, m_h), y_t = sample(dataset, i)
+            self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
             self.assertEqual(int(loc), i % n_locations, "CA2E order: all locations of a time step first")
             offset = LOC_OFFSET * int(loc)
             self.check_sample(np.asarray(x_t) - offset, np.asarray(x_h) - offset,
@@ -116,7 +118,8 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         pipeline = a2e.pipeline.SA2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
         dataset = pipeline._create_dataset(features, targets)
         for i in (0, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h), y_t = sample(dataset, i)
+            (x_t, x_h, y_h, m_h), y_t = sample(dataset, i)
+            self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
             # Target location 0 has no offset; the neighbours carry the same times with an offset.
             self.check_sample(np.asarray(x_t)[:, 0], np.asarray(x_h)[:, 0], y_h, y_t)
             np.testing.assert_array_equal(np.asarray(x_h)[:, 2] - 2 * LOC_OFFSET, np.asarray(x_h)[:, 0])

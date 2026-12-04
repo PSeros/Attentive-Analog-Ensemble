@@ -135,6 +135,10 @@ class Api:
         """
         Api around the embedding network in trained models, transforming forecast sequences into embedding vectors.
 
+        Missing values (NaN) are set to 0 after the normalization, as in training. The embeddings of windows with
+        missing values are placeholders: select the usable ones with `EvaluationSplit.query_valid` and
+        `EvaluationSplit.archive_valid` (a2e.io.evaluation_split).
+
         Args:
             forecasts (tf.Tensor): Forecast sequences to be embedded. Shape (batch, timesteps>=seq_len, features).
             model_path (str): Path to load a trained model from if no model is loaded (optional).
@@ -159,11 +163,12 @@ class Api:
         assert self.config, "No ModelConfig. Load the Api with a ModelConfig, or provide a config_path."
         assert forecasts.shape[0] >= self.model.seq_len, f"Forecast sequence length is too short. Should be at least {self.model.seq_len}."
 
-        # Normalize data
+        # Normalize data, placeholder 0 for missing values
         forecasts = tf.keras.layers.Normalization(
             mean=self._normalizer_value(self.config.forecast_normalizer_mean),
             variance=self._normalizer_value(self.config.forecast_normalizer_variance)
         )(forecasts)
+        forecasts = tf.where(tf.math.is_finite(forecasts), forecasts, tf.zeros_like(forecasts))
 
         # Location conditioning (CA2E): the same location embedding as in training
         loc = None

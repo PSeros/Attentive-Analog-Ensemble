@@ -1,6 +1,8 @@
 from a2e.pipeline.base import *
 
 class CA2EPipeline(BaseTrainingPipeline):
+    mask_axes = 2  # masks of missing values per time step and location
+
     def __init__(self, *args, **kwargs):
         """
         Specialised TrainingPipeline used to supply a dataset for training CA2E.
@@ -51,6 +53,7 @@ class CA2EPipeline(BaseTrainingPipeline):
         Sampling logic goes first over all locations before shifting to the next time step:
         sample = i * max_locations + loc, i.e.
         loc=0, i=0; loc=1, i=0 ... loc=total_loc, i=0; loc=0, i=1; loc=1, i=1 ... loc=total_loc, i=sample_per_loc
+        Inputs (X_t, X_h, Y_h, loc, m_h), target y_t; the archive mask m_h is that of the location.
         """
         sample = tf.cast(sample, tf.int32)
         i = sample // self.config.max_locations
@@ -69,4 +72,5 @@ class CA2EPipeline(BaseTrainingPipeline):
 
         # Target
         y_t = a_data[end - self.config.foresight, loc]
-        return (X_t, X_h, Y_h, loc), y_t
+        m_h = self._archive_mask(i, loc)  # usable archive windows (missing values)
+        return (X_t, X_h, Y_h, loc, m_h), y_t

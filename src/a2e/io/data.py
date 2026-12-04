@@ -9,11 +9,18 @@ A window that ends in row r contains the forecasts up to x_{t+foresight} and the
 y_{t-time_to_target}, with target time t = r + time_to_target. Its target value is y_t = targets[r - foresight].
 The issue time t - time_to_target is the time of the newest observation in the window (raw time index r).
 The same convention holds for every archive window: its ensemble value is the value at its own target time.
+
+Missing values: forecasts and observations may contain NaN. A window is valid if the rows that determine its
+embedding (`window_length`) have no missing value; a query or archive window is usable if its window is valid and its
+value (target or ensemble value) is observed. The training pipelines and `evaluation_split` derive these masks from
+the NaN. Invalid archive windows get the weight 0 in the cross-attention (training) or are removed from the archive
+(evaluation); invalid queries are not used. Without missing values, all masks are True and the results are unchanged.
 """
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 import numpy as np
 import tensorflow as tf
+from a2e.layer.encoder import receptive_field
 
 
 def build_features(
@@ -25,6 +32,7 @@ def build_features(
 ) -> Tuple[tf.Tensor, tf.Tensor]:
     """
     Builds the model inputs and the target values with the index convention of the module docstring.
+    Missing values (NaN) are kept, see the module docstring.
 
     Args:
         forecasts: Raw forecasts, shape (time, vars) or (time, locations, vars).
@@ -56,6 +64,44 @@ def build_features(
     return features, targets
 
 
+def finite_rows(x, n_leading: int = 1) -> np.ndarray:
+    """
+    True for the entries of the first `n_leading` axes of `x` without a missing (non-finite) value.
+
+    Examples: features (time, d_vars) -> (time,); features (time, locations, d_vars) -> (time,) with n_leading = 1
+    (all locations complete) or (time, locations) with n_leading = 2.
+    """
+    finite = np.isfinite(np.asarray(x))
+    return finite.reshape(finite.shape[:n_leading] + (-1,)).all(axis=-1)
+
+
+def valid_windows(row_valid: np.ndarray, length: int) -> np.ndarray:
+    """
+    True for the rows r in which a window of `length` rows ends that has only valid rows (r - length + 1 ... r), along
+    axis 0. Rows before the first row count as valid: the encoder sees zero padding there.
+
+    Args:
+        row_valid: bool, shape (time, ...), e.g. from `finite_rows`.
+        length: Window length, see `window_length`.
+    """
+    invalid = np.cumsum(~np.asarray(row_valid, dtype=bool), axis=0)
+    before = np.zeros_like(invalid)
+    before[length:] = invalid[:-length]
+    return (invalid - before) == 0
+
+
+def window_length(config) -> int:
+    """
+    Number of rows that determine the embedding of a window: seq_len, or the receptive field of the WaveNet encoder
+    (A2E, CA2E, SA2E) if it is larger (see `a2e.layer.encoder.warn_receptive_field`). MiniA2E and settings without
+    `n_blocks` (AnEn) use seq_len.
+    """
+    n_blocks = getattr(config, "n_blocks", None)
+    if not n_blocks or getattr(config, "model_type", None) == "MiniA2E":
+        return config.seq_len
+    return max(config.seq_len, receptive_field(config.seq_len, n_blocks))
+
+
 def evaluation_test_size(num_timesteps: int, lookback: int, test_fraction: float = 0.3) -> int:
     """
     Number of evaluation samples per location as in the submitted evaluation (Table 2: 3720 samples).
@@ -74,6 +120,8 @@ class EvaluationSplit:
     Queries and static archive for the evaluation of a trained model.
 
     The embeddings are `Api.embed(features)`: embedding j belongs to the window that ends in row j + seq_len - 1.
+    `query_valid` and `archive_valid` mark the windows without missing values whose value is observed (module
+    docstring); y_t and y_h are NaN where the value is missing.
 
     Attributes:
         query: Slice of the embeddings used as queries.
@@ -84,6 +132,8 @@ class EvaluationSplit:
         first_query_row: Row of `features` in which the first query window ends.
         last_archive_row: Row of `features` in which the newest archive window ends.
         foresight: config.foresight used for the split.
+        query_valid: Usable queries, bool, shape (n_queries,).
+        archive_valid: Usable archive windows, bool, shape (n_archive,).
     """
     query: slice
     archive: slice
@@ -93,6 +143,8 @@ class EvaluationSplit:
     first_query_row: int
     last_archive_row: int
     foresight: int
+    query_valid: np.ndarray
+    archive_valid: np.ndarray
 
 
 def evaluation_split(
@@ -109,11 +161,14 @@ def evaluation_split(
     - Targets: y_t = targets[r - foresight] for the query window ending in row r.
     - Archive: all earlier windows whose ensemble value targets[r - foresight] lies at or before the issue time of
       the first query. The ensemble value of an archive window is its value at its own target time.
+    - Validity: a query or archive window ending in row r is usable if the `window_length(config)` rows up to r have
+      no missing value and targets[r - foresight] is observed (`query_valid`, `archive_valid`).
 
     Args:
         features: Output of `build_features`, shape (time, ..., d_vars).
         targets: Output of `build_features`, shape (time, 1).
-        config: ModelConfig (or any object with `seq_len`, `foresight` and `time_to_target`).
+        config: ModelConfig (or any object with `seq_len`, `foresight` and `time_to_target`; `model_type` and
+            `n_blocks` for the receptive field, see `window_length`).
         test_size: Number of queries.
         end: Row after the last query window. Defaults to len(features).
 
@@ -138,6 +193,12 @@ def evaluation_split(
         raise ValueError(f"targets must have shape (time,) or (time, 1), got {tuple(targets.shape)}.")
     y = targets[:, 0] if len(targets.shape) == 2 else targets
     target_rows = np.arange(first_query_row - fs, end - fs)
+
+    # Usable windows: no missing value in the rows that determine the embedding, value observed
+    window_valid = valid_windows(finite_rows(features), window_length(config))
+    value_valid = finite_rows(y)
+    query_rows = np.arange(first_query_row, end)
+    archive_rows = np.arange(first_archive_row, last_archive_row + 1)
     return EvaluationSplit(
         query=slice(first_query_row - offset, end - offset),
         archive=slice(first_archive_row - offset, last_archive_row - offset + 1),
@@ -147,6 +208,8 @@ def evaluation_split(
         first_query_row=first_query_row,
         last_archive_row=last_archive_row,
         foresight=fs,
+        query_valid=window_valid[query_rows] & value_valid[query_rows - fs],
+        archive_valid=window_valid[archive_rows] & value_valid[archive_rows - fs],
     )
 
 
@@ -158,6 +221,8 @@ def anen_inputs(features: tf.Tensor, targets: tf.Tensor, split: EvaluationSplit,
     AnEn compares windows t ± temporal_window and takes the target of the window center. With
     temporal_window = foresight the center row of a window ending in row r is r - foresight, which is the convention
     of `build_features`. The archive ends with the same window as the A2E archive of `split`.
+    AnEn skips archive windows with missing values; the ensembles of queries with missing values are undefined and
+    are removed with `split.query_valid`.
 
     Returns:
         [current features, archive features, archive targets] for `AnEn(...)(inputs)`.

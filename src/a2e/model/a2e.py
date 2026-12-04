@@ -1,6 +1,6 @@
 import tensorflow as tf
 from a2e.layer.encoder import Encoder
-from a2e.layer.cross_attention import CrossAttention
+from a2e.layer.cross_attention import CrossAttention, align_archive_mask
 
 @tf.keras.utils.register_keras_serializable(package="A2E")
 class A2E(tf.keras.Model):
@@ -46,10 +46,12 @@ class A2E(tf.keras.Model):
         """
         Embeddings of the current and the historical windows and the aligned archive values.
 
-        :param inputs: (x_c, x_h, y_h) as in `call`
-        :return: z_c (batch, 1, d_model), z_h (batch, new_lookback, d_model), y_h (batch, new_lookback)
+        :param inputs: (x_c, x_h, y_h) or (x_c, x_h, y_h, m_h) as in `call`
+        :return: z_c (batch, 1, d_model), z_h (batch, new_lookback, d_model), y_h (batch, new_lookback),
+            m_h (batch, new_lookback) bool or None
         """
-        x_c, x_h, y_h = inputs
+        x_c, x_h, y_h = inputs[:3]
+        m_h = inputs[3] if len(inputs) > 3 else None
 
         # Encode both current and historical data with siamese encoder
         z_c = self.encoder(x_c, training=training)  # shape (batch, seq_len, d_model)
@@ -57,7 +59,8 @@ class A2E(tf.keras.Model):
 
         # Align y_h (remove padded region)
         y_h = y_h[:, self.seq_len - 1:, 0]          # shape (batch, new_lookback)
-        return z_c, z_h, y_h
+        m_h = align_archive_mask(m_h, self.seq_len)  # shape (batch, new_lookback) or None
+        return z_c, z_h, y_h, m_h
 
     def call(self, inputs, training=None) -> tf.Tensor:
         """
@@ -65,15 +68,16 @@ class A2E(tf.keras.Model):
             - [0] x_c: Tensor with current forecasts  (batch, seq_len, d_vars)
             - [1] x_h: Tensor with historical forecasts (batch, lookback, d_vars)
             - [2] y_h: Tensor with historical observations (batch, lookback, 1)
+            - [3] m_h (optional): Archive mask (batch, lookback), False for archive windows with missing values
         :param training: Enables dropout. Keras 3 fit() passes training=True only if call() accepts it.
         :return: Tensor for aligned-output:
             - [:, :, 0] Y_h: Tensor with historical observations (batch, lookback)
             - [:, :, 1] W_h: Tensor with historical weights (batch, lookback)
         """
-        z_c, z_h, y_h = self.encode(inputs, training=training)
+        z_c, z_h, y_h, m_h = self.encode(inputs, training=training)
 
         # Cross-Attention -> Attention Weights, Values | both with shape (batch, new_lookback) or (batch, k)
-        y_h, w_h = self.cross_attention(query=z_c, keys=z_h, values=y_h, k=self.k)
+        y_h, w_h = self.cross_attention(query=z_c, keys=z_h, values=y_h, k=self.k, key_mask=m_h)
 
         # Merge Outputs -> shape (batch, lookback, 2) or (batch, k, 2)
         y_h = tf.expand_dims(y_h, axis=-1)          # shape (batch, None, 1)

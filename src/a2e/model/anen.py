@@ -1,10 +1,24 @@
+import numpy as np
 import tensorflow as tf
+
+
+def _nan_std(x: tf.Tensor, finite: tf.Tensor) -> tf.Tensor:
+    """Standard deviation along axis 0 over the finite values."""
+    count = tf.reduce_sum(tf.cast(finite, x.dtype), axis=0)
+    mean = tf.reduce_sum(tf.where(finite, x, tf.zeros_like(x)), axis=0) / count
+    variance = tf.reduce_sum(tf.where(finite, tf.square(x - mean), tf.zeros_like(x)), axis=0) / count
+    return tf.sqrt(variance)
+
 
 class AnEn(tf.keras.Model):
     """
     Analog Ensemble (AnEn) implementation in TensorFlow with integrated windowing.
 
     This model handles the full AnEn process with dissimilarity defined by Delle Monache et al. (2013).
+
+    Missing values (NaN): historical windows with a missing forecast or observation are never selected as analogs,
+    and the feature standard deviations use the finite values. The ensembles of current windows with missing values
+    are undefined; remove them with `EvaluationSplit.query_valid`.
     """
 
     def __init__(self,
@@ -81,8 +95,11 @@ class AnEn(tf.keras.Model):
         Args:
             historical_forecasts: (n_historical, time_steps, features)
         """
-        # Compute standard deviation across all windows and time steps within windows
-        stds = tf.math.reduce_std(historical_forecasts, axis=0)
+        # Compute standard deviation across all windows and time steps within windows (finite values only)
+        finite = tf.math.is_finite(historical_forecasts)
+        stds = tf.cond(tf.reduce_all(finite),
+                       lambda: tf.math.reduce_std(historical_forecasts, axis=0),
+                       lambda: _nan_std(historical_forecasts, finite))
 
         # Avoid division by zero
         stds = tf.maximum(stds, 1e-8)
@@ -180,10 +197,16 @@ class AnEn(tf.keras.Model):
             # Align historical observations
             y_h = y_h[self.temporal_window:-self.temporal_window]
 
+        # Historical windows with a missing forecast or observation get an infinite dissimilarity
+        h_valid = tf.reduce_all(tf.math.is_finite(x_h), axis=[1, 2]) & tf.reduce_all(
+            tf.reshape(tf.math.is_finite(y_h), [tf.shape(y_h)[0], -1]), axis=-1)
+        h_valid = tf.expand_dims(h_valid, 0)
+
         # Dissimilarity (AnEn equation) and analog selection, in chunks of current windows (rows are independent)
         ensembles = []
         for start in range(0, x_t.shape[0], self.chunk_size):
             dissimilarity = self.compute_dissimilarity_matrix(x_t[start:start + self.chunk_size], x_h)
+            dissimilarity = tf.where(h_valid, dissimilarity, tf.constant(np.inf, dtype=dissimilarity.dtype))
             ensembles.append(self.select_analogs(dissimilarity, y_h))
         analog_ensemble = tf.concat(ensembles, axis=0)
 

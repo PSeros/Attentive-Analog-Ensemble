@@ -1,9 +1,33 @@
+import math
 import numpy as np
 import tensorflow as tf
 from abc import ABC, abstractmethod
 from a2e.io.config import ModelConfig
+from a2e.io.data import finite_rows, valid_windows, window_length
+
+
+def _complete_rows(x: tf.Tensor) -> tf.Tensor:
+    """
+    Vectors along the last axis of `x` without missing values, shape (n, 1, ..., last axis) with the rank of `x`;
+    `x` itself if it is complete. The rank is kept because the normalizer stores its statistics in the broadcast
+    shape of its input (A2E (1, F), CA2E/SA2E (1, 1, F)).
+    """
+    complete = tf.reduce_all(tf.math.is_finite(x), axis=-1)
+    if bool(tf.reduce_all(complete)):
+        return x
+    rows = tf.boolean_mask(x, complete)
+    return tf.reshape(rows, [-1] + [1] * (len(x.shape) - 2) + [x.shape[-1]])
+
+
+def _fill_missing(x: tf.Tensor) -> tf.Tensor:
+    """Placeholder 0 for missing values (NaN)."""
+    return tf.where(tf.math.is_finite(x), x, tf.zeros_like(x))
+
 
 class BaseTrainingPipeline(ABC):
+    # Leading axes of the data with one mask entry each: 1 -> (time,), 2 -> (time, locations) (CA2E)
+    mask_axes = 1
+
     def __init__(
             self,
             forecasts: tf.Tensor,
@@ -13,6 +37,8 @@ class BaseTrainingPipeline(ABC):
             batch_size: int,):
         """
         Base class for TrainingPipelines used to supply a dataset for training.
+
+        Missing values (NaN) are allowed in forecasts and observations, see `_prepare_dataset`.
 
         Args:
             forecasts (np.ndarray): Historical forecast data.
@@ -26,8 +52,10 @@ class BaseTrainingPipeline(ABC):
         self.num_timesteps = self.forecasts.shape[0]
         self.config = config
         self.batch_size = batch_size
-        self.train_size = None
-        self.test_size = None
+        self.train_size = None      # samples of the training period (with and without missing values)
+        self.test_size = None       # samples of the test period (with and without missing values)
+        self.train_indices = None   # usable samples of the training period
+        self.test_indices = None    # usable samples of the test period
 
         # Initialize datasets
         self.train_dataset = None
@@ -36,24 +64,44 @@ class BaseTrainingPipeline(ABC):
         self._f_norm = None
         self._o_norm = None
 
+        # Masks of missing values, shape (time,) or (time, locations), see _prepare_dataset
+        self.window_valid = None
+        self.value_valid = None
+        self.archive_valid = None
+        self._archive_valid = None
+
         # Initialize Normalizer
         self.f_normalizer = tf.keras.layers.Normalization()
         self.o_normalizer = tf.keras.layers.Normalization()
 
     def _prepare_dataset(self) -> None:
-        """Create and adapt normalizers on training data."""
+        """
+        Adapts the normalizers on the training data, builds the masks of missing values and the datasets.
+
+        Missing values (NaN):
+        - The normalizers use the complete rows of the training data. After the normalization, missing values are
+          set to 0 (placeholder).
+        - `window_valid[r]`: the `window_length(config)` rows up to row r have no missing value.
+          `value_valid[r]`: the value of row r is observed.
+          `archive_valid[r]`: the archive window with the value of row r (ending in row r + foresight) is usable.
+        - Each sample carries the archive mask m_h = archive_valid[i : i + lookback]; the cross-attention gives the
+          masked archive windows the weight 0, so the placeholders do not reach the loss.
+        - Only samples with a valid query window, an observed target and at least one usable archive window are used
+          (`train_indices`, `test_indices`). The split into training and test period does not change.
+        Without missing values, all masks are True and all samples are used.
+        """
         time_steps = self.forecasts.shape[0]
         idx = int(time_steps - tf.math.ceil(time_steps * self.test_size_fraction))
         f_train, f_test = tf.split(self.forecasts, [idx, -1])
         o_train, o_test = tf.split(self.observations, [idx, -1])
 
-        # Adapt Normalizer on training data
-        self.f_normalizer.adapt(f_train)
-        self.o_normalizer.adapt(o_train)
+        # Adapt Normalizer on the complete rows of the training data
+        self.f_normalizer.adapt(_complete_rows(f_train))
+        self.o_normalizer.adapt(_complete_rows(o_train))
 
-        # Normalize full dataset
-        full_f_norm = self.f_normalizer(self.forecasts)
-        full_o_norm = self.o_normalizer(self.observations)
+        # Normalize full dataset, placeholder 0 for missing values
+        full_f_norm = _fill_missing(self.f_normalizer(self.forecasts))
+        full_o_norm = _fill_missing(self.o_normalizer(self.observations))
 
         # Store normalization parameters in config
         self.config.forecast_normalizer_mean = self.f_normalizer.mean.numpy().tolist()
@@ -61,16 +109,57 @@ class BaseTrainingPipeline(ABC):
         self.config.observation_normalizer_mean = self.o_normalizer.mean.numpy().tolist()
         self.config.observation_normalizer_variance = self.o_normalizer.variance.numpy().tolist()
 
+        # Masks of missing values
+        fs = self.config.foresight
+        self.window_valid = valid_windows(finite_rows(self.forecasts, self.mask_axes), window_length(self.config))
+        self.value_valid = finite_rows(self.observations, self.mask_axes)
+        self.archive_valid = np.zeros_like(self.value_valid)
+        self.archive_valid[:time_steps - fs] = self.window_valid[fs:] & self.value_valid[:time_steps - fs]
+        self._archive_valid = tf.constant(self.archive_valid)
+
+        # Usable samples of the training and the test period
+        valid = self._sample_valid().reshape(-1)
+        self.train_indices = np.flatnonzero(valid[:self.train_size])
+        self.test_indices = self.train_size + np.flatnonzero(valid[self.train_size:])
+        if len(self.train_indices) == 0 or len(self.test_indices) == 0:
+            raise ValueError(f"No usable samples: {len(self.train_indices)} for training, "
+                             f"{len(self.test_indices)} for testing.")
+        if not valid.all():
+            print(f"Samples with missing values excluded: {self.train_size - len(self.train_indices)} of "
+                  f"{self.train_size} (training), {self.test_size - len(self.test_indices)} of {self.test_size} (test)")
+
         # Create sequential dataset
         self._f_norm, self._o_norm = full_f_norm, full_o_norm
         self.full_dataset = self._create_dataset(full_f_norm, full_o_norm)
 
         # Split, batch and prefetch datasets
-        train_dataset = self.full_dataset.take(self.train_size).repeat()
+        train_dataset = self._create_dataset(full_f_norm, full_o_norm, indices=self.train_indices).repeat()
         self.train_dataset = train_dataset.batch(self.batch_size).prefetch(tf.data.AUTOTUNE)
 
-        test_dataset = self.full_dataset.skip(self.train_size).repeat()
+        test_dataset = self._create_dataset(full_f_norm, full_o_norm, indices=self.test_indices).repeat()
         self.test_dataset = test_dataset.batch(self.batch_size).prefetch(tf.data.AUTOTUNE)
+
+    def _sample_valid(self) -> np.ndarray:
+        """
+        Usable samples, shape (samples per location[, locations]): the query window ending in row
+        end = i + lookback + time_to_target is valid, its target value[end - foresight] is observed, and at least one
+        archive window used by the model (positions seq_len - 1 ... lookback - 1 of the sample) is usable.
+        """
+        cfg = self.config
+        n = self.num_timesteps - cfg.lookback - cfg.time_to_target
+        i = np.arange(n)
+        end = i + cfg.lookback + cfg.time_to_target
+        query = self.window_valid[end] & self.value_valid[end - cfg.foresight]
+        # counts[j]: usable archive windows with value rows < j
+        counts = np.concatenate([np.zeros_like(self.archive_valid[:1], dtype=np.int64),
+                                 np.cumsum(self.archive_valid, axis=0)])
+        archive = counts[i + cfg.lookback] - counts[i + cfg.seq_len - 1] > 0
+        return query & archive
+
+    def _archive_mask(self, i, loc=None) -> tf.Tensor:
+        """Archive mask m_h of the sample at time i, shape (lookback,), True for usable archive windows."""
+        m_h = self._archive_valid[i: i + self.config.lookback]
+        return m_h if loc is None else m_h[:, loc]
 
     def get_train_data(self) -> tf.data.Dataset:
         """Get training dataset."""
@@ -82,29 +171,31 @@ class BaseTrainingPipeline(ABC):
 
     def get_probe_data(self, n: int):
         """
-        One fixed batch of `n` training samples, evenly spaced over the training period (normalized like the
+        One fixed batch of `n` usable training samples, evenly spaced over the training period (normalized like the
         training data). Used to monitor attention weights and gradients during training.
 
         Returns:
             (inputs, targets) of one batch.
         """
-        indices = np.unique(np.linspace(0, self.train_size - 1, n).round().astype(np.int64))
-        dataset = self._create_dataset(self._f_norm, self._o_norm, indices=indices)
-        return next(iter(dataset.batch(len(indices))))
+        positions = np.unique(np.linspace(0, len(self.train_indices) - 1, n).round().astype(np.int64))
+        dataset = self._create_dataset(self._f_norm, self._o_norm, indices=self.train_indices[positions])
+        return next(iter(dataset.batch(len(positions))))
 
     def get_train_steps(self) -> int:
         """Get the number of training steps per epoch."""
-        return int(tf.math.ceil(self.train_size / self.batch_size))
+        return math.ceil(len(self.train_indices) / self.batch_size)
 
     def get_test_steps(self) -> int:
         """Get the number of test steps per epoch."""
-        return int(tf.math.ceil(self.test_size / self.batch_size))
+        return math.ceil(len(self.test_indices) / self.batch_size)
 
     @abstractmethod
     def _validate_inputs(self):
-        # General assertions
-        tf.debugging.assert_all_finite(self.forecasts, message="NaN/Inf in forecasts")
-        tf.debugging.assert_all_finite(self.observations, message="NaN/Inf in observations")
+        # General assertions; missing values are NaN, Inf is not allowed
+        tf.debugging.assert_equal(tf.reduce_any(tf.math.is_inf(self.forecasts)), False,
+                                  message="Inf in forecasts (missing values have to be NaN)")
+        tf.debugging.assert_equal(tf.reduce_any(tf.math.is_inf(self.observations)), False,
+                                  message="Inf in observations (missing values have to be NaN)")
         tf.debugging.assert_equal(
             tf.shape(self.forecasts)[0],
             tf.shape(self.observations)[0],
@@ -134,5 +225,5 @@ class BaseTrainingPipeline(ABC):
 
     @abstractmethod
     def _extract_sample(self, f_data, a_data, i):
-        """Returns (inputs, target) of sample i."""
+        """Returns (inputs, target) of sample i; the last input is the archive mask m_h (`_archive_mask`)."""
         pass
