@@ -1,0 +1,40 @@
+{
+  "model_type": "A2E",
+  "similarity_metric": "cosine_similarity",
+  "d_model": 32,
+  "n_blocks": 5,
+  "seq_len": 76,
+  "lookback": 17520,
+  "time_to_target": 2,
+  "d_vars": 1,
+  "foresight": 1,
+  "dropout": 0.3,
+  "g_param": "g",
+  "max_locations": null,
+  "d_loc": null,
+  "locations_kernel_size": null,
+  "epochs": 81,
+  "seed": 42,
+  "best_epoch": 66,
+  "best_val_loss": 0.7185371518135071,
+  "forecast_normalizer_mean": [
+    [
+      3.2925212383270264
+    ]
+  ],
+  "forecast_normalizer_variance": [
+    [
+      4.811825275421143
+    ]
+  ],
+  "observation_normalizer_mean": [
+    [
+      3.5860185623168945
+    ]
+  ],
+  "observation_normalizer_variance": [
+    [
+      3.4364848136901855
+    ]
+  ]
+}
