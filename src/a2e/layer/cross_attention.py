@@ -1,3 +1,4 @@
+import math
 import tensorflow as tf
 from a2e.metrics.computation import (compute_cosine_similarity, compute_pearson_correlation,
                                      compute_scaled_dot_product, compute_euclidean_distance)
@@ -30,7 +31,8 @@ def align_archive_mask(m_h, seq_len):
 # Parametrizations of g, one trainable weight each (ModelConfig.g_param):
 #   "g":   scores = g · s, g starts at g_0 (submitted models)
 #   "tau": scores = s / τ, τ = 1/g starts at 1/g_0
-G_PARAMS = ("g", "tau")
+#   "log_tau": scores = s / exp(w), w = log τ starts at −log g_0
+G_PARAMS = ("g", "tau", "log_tau")
 
 @tf.keras.utils.register_keras_serializable(package="A2E")
 class CrossAttention(tf.keras.layers.Layer):
@@ -48,7 +50,9 @@ class CrossAttention(tf.keras.layers.Layer):
                 "g": g itself (submitted models). An Adam step changes g by at most about the learning rate, which
                     is very little relative to g_0 (≈ 28 for a two-year archive).
                 "tau": the similarity is divided by τ = 1/g, τ starts at 1/g_0. The same step on τ changes g by
-                    about lr · g relatively, so g can adapt during training.
+                    about lr · g relatively, so g can adapt during training. τ is not bounded away from 0.
+                "log_tau": the similarity is divided by τ = exp(w), w = log τ starts at −log g_0. A step on w changes
+                    g by about lr relatively, independent of the value of g, and g stays positive.
         """
         super().__init__(name=name, *args, **kwargs)
         self.similarity_metric = similarity_metric
@@ -58,7 +62,7 @@ class CrossAttention(tf.keras.layers.Layer):
         if g_param not in G_PARAMS:
             raise ValueError(f"Unknown g_param: {g_param}. Supported: {G_PARAMS}")
         self.g_param = g_param
-        self.g_weight = None    # trainable weight behind g: g or τ = 1/g (g_param)
+        self.g_weight = None    # trainable weight behind g: g, τ = 1/g or log τ (g_param)
 
         assert similarity_metric in list(SIMILARITY_METRICS.keys()),\
             ValueError(f"Unknown similarity metric: {similarity_metric}\n"
@@ -79,7 +83,7 @@ class CrossAttention(tf.keras.layers.Layer):
         # Henry et al. 2020: "Query-Key Normalization for Transformers"
         # One weight in both variants: the saved weights of the layer are matched by position, not by name.
         if self.similarity_metric in TEMPERATURE_METRICS:
-            initial = 1.0 / self.g_zero if self.g_param == "tau" else self.g_zero
+            initial = {"g": self.g_zero, "tau": 1.0 / self.g_zero, "log_tau": -math.log(self.g_zero)}[self.g_param]
             self.g_weight = self.add_weight(
                 name=self.g_param,
                 shape=(),
@@ -104,11 +108,13 @@ class CrossAttention(tf.keras.layers.Layer):
 
     @property
     def g(self):
-        """Temperature g: the weight itself, or 1/τ (g_param). AttributeError for metrics without g."""
+        """Temperature g: the weight itself, 1/τ or exp(−log τ) (g_param). AttributeError for metrics without g."""
         if self.g_weight is None:
             raise AttributeError(f"No temperature g for {self.similarity_metric} (or layer not built).")
         if self.g_param == "tau":
             return tf.math.reciprocal(self.g_weight)
+        if self.g_param == "log_tau":
+            return tf.exp(-self.g_weight)
         return self.g_weight
 
     def scores(self, query, keys):
@@ -127,6 +133,8 @@ class CrossAttention(tf.keras.layers.Layer):
         if self.similarity_metric in TEMPERATURE_METRICS:
             if self.g_param == "tau":
                 similarity = tf.divide(similarity, self.g_weight)
+            elif self.g_param == "log_tau":
+                similarity = tf.multiply(similarity, tf.exp(-self.g_weight))
             else:
                 similarity = tf.multiply(similarity, self.g) # Scales the similarity
         return similarity

@@ -43,8 +43,8 @@ class Api:
         so that the result of one model does not depend on models trained before it in the same process.
         Op determinism is not enabled (runtime).
 
-        With `config.g_param = "tau"`, τ = 1/g of the cross-attention is excluded from the weight decay of the
-        optimizer (AdamW). With "g", g is trained as in the submitted models (with weight decay).
+        With `config.g_param = "tau"` or `"log_tau"`, the weight behind g (τ = 1/g or log τ) is excluded from the
+        weight decay of the optimizer (AdamW). With "g", g is trained as in the submitted models (with weight decay).
 
         After the final save, `<model_name>_history.json` is written next to the model (see `_save_history`).
         It is the marker for a finished training run. It contains the training time (TrainingTimer): seconds per
@@ -357,8 +357,9 @@ class Api:
 
     def _exclude_g_from_weight_decay(self) -> None:
         """
-        No weight decay (AdamW) on τ = 1/g of the cross-attention (`config.g_param = "tau"`): weight decay is no
-        sensible regularization for a temperature, it would pull τ towards 0, i.e. g towards infinity.
+        No weight decay (AdamW) on the weight behind g for `config.g_param = "tau"` or `"log_tau"`: weight decay is no
+        sensible regularization for a temperature, it would pull τ towards 0 (g towards infinity) or log τ towards 0
+        (g towards 1).
         With "g" nothing changes, so that the models train as the submitted ones.
         Must run before the optimizer is built (first gradient step); replaces exclusions that were set on the
         optimizer before.
@@ -366,7 +367,7 @@ class Api:
         attention = self.model.cross_attention
         g_weight = getattr(attention, "g_weight", None)
         optimizer = self.model.optimizer
-        if g_weight is None or attention.g_param != "tau" or not hasattr(optimizer, "exclude_from_weight_decay"):
+        if g_weight is None or attention.g_param == "g" or not hasattr(optimizer, "exclude_from_weight_decay"):
             return
         optimizer.exclude_from_weight_decay(var_list=[g_weight])
 

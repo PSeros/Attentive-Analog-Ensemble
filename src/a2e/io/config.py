@@ -31,7 +31,8 @@ class ModelConfig:
     foresight: int
     dropout: float = 0
     # Trainable weight behind the temperature g of the cross-attention (CrossAttention, G_PARAMS):
-    # "g" (g itself, submitted models; configs without this field load with "g") or "tau" (similarity / τ, τ = 1/g)
+    # "g" (g itself, submitted models; configs without this field load with "g"), "tau" (similarity / τ, τ = 1/g)
+    # or "log_tau" (similarity / exp(w), w = log τ)
     g_param: str = "g"
 
     # CA2E specific parameters
