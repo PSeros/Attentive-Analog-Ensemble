@@ -76,11 +76,14 @@ class BaseTrainingPipeline(ABC):
 
     def _prepare_dataset(self) -> None:
         """
-        Adapts the normalizers on the training data, builds the masks of missing values and the datasets.
+        Adapts the normalizers, builds the masks of missing values, selects the usable samples and builds the
+        datasets.
+
+        Normalization: the statistics are computed from the rows before the validation period
+        (`_normalization_rows`), on the rows without missing values. After the normalization, missing values are set
+        to 0 (placeholder).
 
         Missing values (NaN):
-        - The normalizers use the complete rows of the training data. After the normalization, missing values are
-          set to 0 (placeholder).
         - `window_valid[r]`: the `window_length(config)` rows up to row r have no missing value.
           `value_valid[r]`: the value of row r is observed.
           `archive_valid[r]`: the archive window with the value of row r (ending in row r + foresight) is usable.
@@ -90,43 +93,9 @@ class BaseTrainingPipeline(ABC):
           (`train_indices`, `test_indices`). The split into training and test period does not change.
         Without missing values, all masks are True and all samples are used.
         """
-        time_steps = self.forecasts.shape[0]
-        idx = int(time_steps - tf.math.ceil(time_steps * self.test_size_fraction))
-        f_train, f_test = tf.split(self.forecasts, [idx, -1])
-        o_train, o_test = tf.split(self.observations, [idx, -1])
-
-        # Adapt Normalizer on the complete rows of the training data
-        self.f_normalizer.adapt(_complete_rows(f_train))
-        self.o_normalizer.adapt(_complete_rows(o_train))
-
-        # Normalize full dataset, placeholder 0 for missing values
-        full_f_norm = _fill_missing(self.f_normalizer(self.forecasts))
-        full_o_norm = _fill_missing(self.o_normalizer(self.observations))
-
-        # Store normalization parameters in config
-        self.config.forecast_normalizer_mean = self.f_normalizer.mean.numpy().tolist()
-        self.config.forecast_normalizer_variance = self.f_normalizer.variance.numpy().tolist()
-        self.config.observation_normalizer_mean = self.o_normalizer.mean.numpy().tolist()
-        self.config.observation_normalizer_variance = self.o_normalizer.variance.numpy().tolist()
-
-        # Masks of missing values
-        fs = self.config.foresight
-        self.window_valid = valid_windows(finite_rows(self.forecasts, self.mask_axes), window_length(self.config))
-        self.value_valid = finite_rows(self.observations, self.mask_axes)
-        self.archive_valid = np.zeros_like(self.value_valid)
-        self.archive_valid[:time_steps - fs] = self.window_valid[fs:] & self.value_valid[:time_steps - fs]
-        self._archive_valid = tf.constant(self.archive_valid)
-
-        # Usable samples of the training and the test period
-        valid = self._sample_valid().reshape(-1)
-        self.train_indices = np.flatnonzero(valid[:self.train_size])
-        self.test_indices = self.train_size + np.flatnonzero(valid[self.train_size:])
-        if len(self.train_indices) == 0 or len(self.test_indices) == 0:
-            raise ValueError(f"No usable samples: {len(self.train_indices)} for training, "
-                             f"{len(self.test_indices)} for testing.")
-        if not valid.all():
-            print(f"Samples with missing values excluded: {self.train_size - len(self.train_indices)} of "
-                  f"{self.train_size} (training), {self.test_size - len(self.test_indices)} of {self.test_size} (test)")
+        full_f_norm, full_o_norm = self._normalize()
+        self._build_masks()
+        self._select_samples()
 
         # Create sequential dataset
         self._f_norm, self._o_norm = full_f_norm, full_o_norm
@@ -138,6 +107,62 @@ class BaseTrainingPipeline(ABC):
 
         test_dataset = self._create_dataset(full_f_norm, full_o_norm, indices=self.test_indices).repeat()
         self.test_dataset = test_dataset.batch(self.batch_size).prefetch(tf.data.AUTOTUNE)
+
+    def _train_time_steps(self) -> int:
+        """Number of time steps i with a training sample (A2E, SA2E: one sample per time step)."""
+        return self.train_size
+
+    def _normalization_rows(self) -> int:
+        """
+        Number of rows for the normalization statistics: the rows up to the target of the last training sample, i.e.
+        the time steps before the validation period. The last training sample i = n - 1 (n = `_train_time_steps`)
+        has its query window ending in row end = n - 1 + lookback + time_to_target and its target in row
+        end - foresight (features: forecast for the target time; targets: the target value).
+        """
+        cfg = self.config
+        return self._train_time_steps() + cfg.lookback + cfg.time_to_target - cfg.foresight
+
+    def _normalize(self):
+        """
+        Adapts the normalizers on the complete rows before the validation period, stores their statistics in the
+        config and returns the normalized forecasts and observations (placeholder 0 for missing values).
+        """
+        rows = self._normalization_rows()
+        self.f_normalizer.adapt(_complete_rows(self.forecasts[:rows]))
+        self.o_normalizer.adapt(_complete_rows(self.observations[:rows]))
+
+        # Normalize full dataset, placeholder 0 for missing values
+        full_f_norm = _fill_missing(self.f_normalizer(self.forecasts))
+        full_o_norm = _fill_missing(self.o_normalizer(self.observations))
+
+        # Store normalization parameters in config
+        self.config.forecast_normalizer_mean = self.f_normalizer.mean.numpy().tolist()
+        self.config.forecast_normalizer_variance = self.f_normalizer.variance.numpy().tolist()
+        self.config.observation_normalizer_mean = self.o_normalizer.mean.numpy().tolist()
+        self.config.observation_normalizer_variance = self.o_normalizer.variance.numpy().tolist()
+        return full_f_norm, full_o_norm
+
+    def _build_masks(self) -> None:
+        """Masks of missing values `window_valid`, `value_valid`, `archive_valid`, see `_prepare_dataset`."""
+        time_steps = self.forecasts.shape[0]
+        fs = self.config.foresight
+        self.window_valid = valid_windows(finite_rows(self.forecasts, self.mask_axes), window_length(self.config))
+        self.value_valid = finite_rows(self.observations, self.mask_axes)
+        self.archive_valid = np.zeros_like(self.value_valid)
+        self.archive_valid[:time_steps - fs] = self.window_valid[fs:] & self.value_valid[:time_steps - fs]
+        self._archive_valid = tf.constant(self.archive_valid)
+
+    def _select_samples(self) -> None:
+        """Usable samples of the training and the test period (`train_indices`, `test_indices`)."""
+        valid = self._sample_valid().reshape(-1)
+        self.train_indices = np.flatnonzero(valid[:self.train_size])
+        self.test_indices = self.train_size + np.flatnonzero(valid[self.train_size:])
+        if len(self.train_indices) == 0 or len(self.test_indices) == 0:
+            raise ValueError(f"No usable samples: {len(self.train_indices)} for training, "
+                             f"{len(self.test_indices)} for testing.")
+        if not valid.all():
+            print(f"Samples with missing values excluded: {self.train_size - len(self.train_indices)} of "
+                  f"{self.train_size} (training), {self.test_size - len(self.test_indices)} of {self.test_size} (test)")
 
     def _sample_valid(self) -> np.ndarray:
         """
