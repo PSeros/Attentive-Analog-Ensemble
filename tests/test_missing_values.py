@@ -6,7 +6,8 @@ Synthetic data with gaps; the masks are compared with a direct computation:
 - a sample is used if its query window is valid, its target is observed and one archive window is usable
 - the normalization statistics come from the complete rows before the validation period
 - masked archive windows get the attention weight 0, the outputs, loss and gradients stay finite
-- evaluation_split marks the usable queries and archive windows, AnEn never selects incomplete analogs
+- evaluation_split marks the usable queries and archive windows, AnEn never selects incomplete analogs; the AnEn
+  dissimilarity equals the formula computed directly
 - rolling archive: each query uses the windows known at its issue time (rolling_archive, Api.retrieve with
   n_usable, AnEn with the fourth input); the first query has the static archive
 
@@ -302,6 +303,20 @@ class TestEvaluation(unittest.TestCase):
             self.assertTrue(np.isfinite(self.f[centre - 1: centre + 2]).all(), f"analog at row {centre} incomplete")
         archive = np.asarray(inputs[1])
         np.testing.assert_allclose(model.feature_stds.numpy(), np.nanstd(archive, axis=0), rtol=1e-5)
+
+    def test_anen_dissimilarity(self):
+        """The dissimilarity of AnEn equals the formula of Delle Monache et al. (2013), computed directly."""
+        rng = np.random.default_rng(3)
+        current = rng.normal(size=(7, 3, 4)).astype(np.float32)
+        historical = rng.normal(size=(11, 3, 4)).astype(np.float32)
+        model = a2e.model.AnEn(n_analogs=2, temporal_window=1)
+        model.build(((10, 4), (20, 4), (20, 1)))
+        weights, stds = np.array([1.0, 0.5, 2.0, 0.0]), np.array([1.0, 2.0, 0.5, 1.5])
+        model.feature_weights.assign(weights)
+        model.feature_stds.assign(stds)
+        expected = ((weights / stds) * np.sqrt(((current[:, None] - historical[None]) ** 2).sum(axis=2))).sum(axis=-1)
+        np.testing.assert_allclose(model.compute_dissimilarity_matrix(current, historical).numpy(), expected,
+                                   rtol=1e-5)
 
     def test_rolling_archive(self):
         test_size = 30

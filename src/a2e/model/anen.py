@@ -10,6 +10,23 @@ def _nan_std(x: tf.Tensor, finite: tf.Tensor) -> tf.Tensor:
     return tf.sqrt(variance)
 
 
+# Fixed ranks with free sizes: one trace for all calls (XLA compiles per concrete shape)
+@tf.function(jit_compile=True, input_signature=[tf.TensorSpec([None, None, None], tf.float32),
+                                                tf.TensorSpec([None, None, None], tf.float32),
+                                                tf.TensorSpec([None], tf.float32)])
+def _dissimilarity(current: tf.Tensor, historical: tf.Tensor, weights: tf.Tensor) -> tf.Tensor:
+    """
+    sum_i weights_i * sqrt(sum_j (current_j,i - historical_j,i)^2), shape (n_current, n_historical).
+
+    XLA-compiled: XLA fuses difference and square into the sum over the window, so the tensor
+    (n_current, n_historical, window_size, features) is never stored. Traced once with free sizes (no loop over a
+    static number of predictors).
+    """
+    diff = current[:, None, :, :] - historical[None, :, :, :]               # (current, historical, window, features)
+    per_predictor = tf.sqrt(tf.reduce_sum(tf.square(diff), axis=2))         # (n_current, n_historical, features)
+    return tf.reduce_sum(per_predictor * weights, axis=-1)
+
+
 class AnEn(tf.keras.Model):
     """
     Analog Ensemble (AnEn) implementation in TensorFlow with integrated windowing.
@@ -40,7 +57,7 @@ class AnEn(tf.keras.Model):
             temporal_window: Half-width of temporal window (tilde_t)
             learn_weights: Whether feature weights are trainable
             chunk_size: Number of current windows per dissimilarity computation (memory ~ chunk_size * n_historical
-                * window_size * features); the result does not depend on it
+                floats); the result does not depend on it
             name: Model name
         """
         super().__init__(name=name, **kwargs)
@@ -124,30 +141,12 @@ class AnEn(tf.keras.Model):
 
         Returns:
             dissimilarity_matrix: (n_current_windows, n_historical_windows)
+
+        Computed by `_dissimilarity` (XLA).
         """
-        # Expand dimensions for broadcasting
-        # current: (n_current, 1, window_size, features)
-        # historical: (1, n_historical, window_size, features)
-        current_expanded = tf.expand_dims(current_windows, axis=1)
-        historical_expanded = tf.expand_dims(historical_windows, axis=0)
-
-        # Compute squared differences: (n_current, n_historical, window_size, features)
-        diff_squared = tf.square(current_expanded - historical_expanded)
-
-        # Sum over temporal dimension (j in the equation): (n_current, n_historical, features)
-        temporal_sum = tf.reduce_sum(diff_squared, axis=2)
-
-        # Apply square root: (n_current, n_historical, features)
-        temporal_sqrt = tf.sqrt(temporal_sum)
-
-        # Apply feature weights and normalization (W_i/sigma_i): (n_current, n_historical, features)
-        weights_normalized = self.feature_weights / self.feature_stds
-        weighted_distances = weights_normalized * temporal_sqrt
-
-        # Sum over features (i in the equation): (n_current, n_historical)
-        dissimilarity = tf.reduce_sum(weighted_distances, axis=2)
-
-        return dissimilarity
+        weights_normalized = self.feature_weights / self.feature_stds   # W_i / sigma_i
+        return _dissimilarity(tf.cast(current_windows, tf.float32), tf.cast(historical_windows, tf.float32),
+                              weights_normalized)
 
     def select_analogs(
             self,

@@ -44,7 +44,7 @@ CSV = EVALUATION_DIR / "metrics_evaluation.csv"
 
 # AnEn window t ± 1 with the index convention of a2e.io.build_features (seq_len 3 = 2 * temporal_window + 1)
 ANEN_WINDOW = dict(seq_len=3, foresight=1, time_to_target=2)
-ANEN_CHUNK_SIZE = 32  # query windows per dissimilarity computation (memory), does not change the result
+ANEN_CHUNK_SIZE = 256  # query windows per dissimilarity computation (memory), does not change the result
 
 
 def load_api(paths) -> a2e.io.Api:
