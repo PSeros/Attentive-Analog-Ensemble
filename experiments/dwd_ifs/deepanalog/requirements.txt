@@ -1,0 +1,10 @@
+# Environment for DeepAnalogs (PyTorch), separate from the TensorFlow environment .venv; setup in
+# experiments/dwd_ifs/run_deepanalog.sh.
+# numpy < 2: DeepAnalogs/EarlyStopping.py uses np.Inf.
+# torch 2.5: train.py passes verbose=True to ReduceLROnPlateau and saves the models with torch.jit.script.
+DeepAnalogs @ git+https://github.com/uga-gaim/DeepAnalog.git@6544a80d4386c5ca3d9cc8fd8afa8743aeaa5089
+torch==2.5.1
+numpy==1.26.4
+pandas==2.2.3
+scikit-learn==1.6.1
+netCDF4==1.7.2
