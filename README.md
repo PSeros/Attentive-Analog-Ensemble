@@ -224,6 +224,48 @@ These metrics allow assessment of both probabilistic forecast quality and determ
 
 This repository uses [Weather data by Open-Meteo.com](https://open-meteo.com/).
 
+### DWD stations with IFS HRES forecasts
+
+`experiments/dwd_ifs/` trains and evaluates the models on a dataset of DWD station observations and ECMWF IFS HRES forecasts. The dataset file is written by the a2e-data project (`scripts/a2e_export.py`) and is read from `experiments/data/dwd_ifs/dwd_ifs_hres.npz` (git ignores this folder) or from the path in `A2E_DWD_IFS_FILE`.
+
+- **Observations:** 10 m wind speed at DWD stations, 10-minute mean `FF_10` at the full hour, 2017–2025. Missing values are NaN and are masked (see *Missing values*).
+- **Forecasts:** IFS HRES from the Open-Meteo Historical Forecast API at the nearest grid point, 16 variables: wind speed and u/v components at 10 m and 100 m, gusts, 2 m temperature and dew point, mean sea level pressure, cloud cover (total, low, mid, high), precipitation and shortwave radiation.
+- **Periods of the target times:** 2017–2018 only serve as archive (`lookback`, two years), training 2019–2023, validation 2024 (early stopping and checkpoint), test 2025 (evaluation only). Training uses only the data before the test period. In the evaluation, the archive holds all windows before the test period.
+
+`StationData` (`experiments/dwd_ifs/data.py`) returns the inputs for a model config, so the scripts contain no data preparation:
+
+```python
+data = StationData()
+for station in data.stations_from_argv():                                        # A2E: one model per station
+    features, targets, validation_fraction = data.training_inputs(config, station)
+    api.train(forecasts=features, observations=targets, test_size=validation_fraction, ...)
+
+features, targets, validation_fraction = data.training_inputs(config, stations)   # CA2E: one model, all stations
+```
+
+Model configuration and training settings (batch size, learning rate, `sites_per_step`, XLA, ...) are set in `experiments/dwd_ifs/settings.py`. Every setting can be overridden on the command line; runs with `--tag` are written to `Trained_Models/<model type>/<tag>/` and leave the default models untouched.
+
+```bash
+bash experiments/dwd_ifs/run_training.sh                                   # A2E, CA2E: training and evaluation
+.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 00298              # A2E for these stations
+.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 --batch-size 256 --learning-rate 2e-4 --tag b256
+.venv/bin/python -m experiments.dwd_ifs.CA2E_Train                         # CA2E, all stations of the dataset
+.venv/bin/python -m experiments.dwd_ifs.a2e_metrics                        # test period: A2E and the raw IFS wind speed
+.venv/bin/python -m experiments.dwd_ifs.ca2e_metrics                       # test period: CA2E and the raw IFS wind speed
+```
+
+Training speed on the server:
+
+```bash
+.venv/bin/python -m experiments.dwd_ifs.throughput A2E --batch-size 64 128 256 512 1024
+.venv/bin/python -m experiments.dwd_ifs.throughput CA2E --batch-size 256 1024 --sites-per-step 1 4
+.venv/bin/python -m experiments.dwd_ifs.training_report A2E                # val_loss and time of all runs (incl. tags)
+```
+
+`throughput` measures seconds per training and validation step, the estimated epoch time and the peak GPU memory for every combination of the given settings (`experiments/dwd_ifs/speed/`). `training_report` compares finished runs by their best validation loss and training time.
+
+Trained models are written to `experiments/dwd_ifs/Trained_Models/A2E/<station>/` and `experiments/dwd_ifs/Trained_Models/CA2E/`, the scores to `experiments/dwd_ifs/evaluation/metrics_evaluation.csv`. Stations with a finished training run are skipped, so the A2E training script can be run again after the dataset file has been extended by further stations. CA2E stores the station IDs of its location embeddings in `location_ids` of its config.
+
 ## Why this repository is useful
 
 This repository is intended for researchers and practitioners interested in:
