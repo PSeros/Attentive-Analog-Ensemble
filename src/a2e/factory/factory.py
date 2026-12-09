@@ -64,9 +64,13 @@ class Factory:
             optimizer: Optional[tf.keras.optimizers.Optimizer],
             loss: Optional[tf.keras.losses.Loss],
             metrics: Optional[List[tf.keras.metrics.Metric]],
+            compile_options: Optional[Dict[str, Any]] = None,
             **kwargs) -> tf.keras.Model:
         """
         Fetches and creates any A2E model.
+
+        Args:
+            compile_options: Further arguments of `Model.compile`, e.g. jit_compile or steps_per_execution.
         """
         # Fetch model, params and shapes
         model_class = self._get_model_class()
@@ -75,7 +79,7 @@ class Factory:
         # Initialize, build and compile
         model = model_class(**model_params)
         model.build(input_shape=input_shapes)
-        model.compile(optimizer=optimizer, loss=loss, metrics=metrics or [])
+        model.compile(optimizer=optimizer, loss=loss, metrics=metrics or [], **(compile_options or {}))
         return model
 
     def build_pipeline(self, forecasts,observations, test_size, batch_size):

@@ -30,6 +30,7 @@ class Api:
             callbacks: List[tf.keras.callbacks.Callback] = None,
             save_path: str = None,
             probe_top_k: int = 100,
+            compile_options: dict = None,
     ) -> Tuple[tf.keras.models.Model, tf.keras.callbacks.History]:
         """
         Api for Training any A2E model.
@@ -63,6 +64,8 @@ class Api:
             save_path (str): Path to save model
             probe_top_k (int): k for the gradient and weight share outside the top-k, computed each epoch on a
                 fixed probe batch of `batch_size` training samples (TrainingMonitor).
+            compile_options (dict): Further arguments of `Model.compile`, e.g. {"jit_compile": False} or
+                {"steps_per_execution": 8}. Keras uses XLA (jit_compile "auto") on GPUs by default.
 
         Returns:
             Tuple of (trained_model (tf.keras.models.Model), training_history (tf.keras.callbacks.History))
@@ -93,7 +96,7 @@ class Api:
         epochs_to_train = epochs
 
         if resume_training:
-            success, current_epoch = self._load_existing_model(save_path, optimizer, loss, metrics)
+            success, current_epoch = self._load_existing_model(save_path, optimizer, loss, metrics, compile_options)
             if not success:
                 resume_training = False
                 current_epoch = 0
@@ -102,7 +105,7 @@ class Api:
             tf.keras.utils.set_random_seed(self.config.seed)
 
         if not resume_training:
-            self._create_new_model(optimizer, loss, metrics)
+            self._create_new_model(optimizer, loss, metrics, compile_options)
             self.config.best_epoch = None
             self.config.best_val_loss = None
 
@@ -122,7 +125,7 @@ class Api:
         self._plot_and_save_results(save_path, current_epoch, target_epoch, resume_training, epochs_to_train)
 
         # History JSON last: marks the training run as finished
-        self._save_history(save_path, current_epoch, epochs_to_train, batch_size)
+        self._save_history(save_path, current_epoch, epochs_to_train, batch_size, pipeline, compile_options)
 
         return self.model, self.training_history
 
@@ -289,7 +292,8 @@ class Api:
             else:
                 print("Invalid choice. Please enter 1 or 2.")
 
-    def _load_existing_model(self, save_path: str, optimizer, loss, metrics) -> Tuple[bool, int]:
+    def _load_existing_model(self, save_path: str, optimizer, loss, metrics,
+                             compile_options: dict = None) -> Tuple[bool, int]:
         """
         Load existing model and configuration.
 
@@ -298,6 +302,7 @@ class Api:
             optimizer: Training optimizer
             loss: Loss function
             metrics: List of metrics
+            compile_options: Further arguments of `Model.compile`
 
         Returns:
             Tuple[bool, int]: (success_flag, current_epoch)
@@ -327,7 +332,7 @@ class Api:
             self.model = tf.keras.models.load_model(save_path, compile=False)
 
             # Recompile with new optimizer and loss
-            self.model.compile(optimizer=optimizer, loss=loss, metrics=metrics or [])
+            self.model.compile(optimizer=optimizer, loss=loss, metrics=metrics or [], **(compile_options or {}))
 
             print(f"Resumed model from: {save_path}")
             print("model recompiled with new optimizer and loss function.")
@@ -339,7 +344,7 @@ class Api:
             print("Starting new training instead...")
             return False, 0
 
-    def _create_new_model(self, optimizer, loss, metrics) -> None:
+    def _create_new_model(self, optimizer, loss, metrics, compile_options: dict = None) -> None:
         """
         Create and compile a new model.
 
@@ -347,11 +352,13 @@ class Api:
             optimizer: Training optimizer
             loss: Loss function
             metrics: List of metrics
+            compile_options: Further arguments of `Model.compile`
         """
         self.model = self.factory.build_model(
             optimizer=optimizer,
             loss=loss,
-            metrics=metrics
+            metrics=metrics,
+            compile_options=compile_options,
         )
         print("Created new model.")
 
@@ -512,17 +519,37 @@ class Api:
         names = [tf.config.experimental.get_device_details(gpu).get("device_name", gpu.name) for gpu in gpus]
         return ", ".join(names)
 
+    def _training_record(self, batch_size: int, pipeline=None, compile_options: dict = None) -> dict:
+        """Training settings of the history JSON (values that are not part of the ModelConfig)."""
+        record = {"batch_size": batch_size, "compile_options": dict(compile_options or {})}
+        if pipeline is not None:
+            record.update({
+                "train_steps_per_epoch": pipeline.get_train_steps(),
+                "validation_steps_per_epoch": pipeline.get_test_steps(),
+                "train_samples": int(len(pipeline.train_indices)),
+                "validation_samples": int(len(pipeline.test_indices)),
+            })
+        history = self.training_history.history if self.training_history is not None else {}
+        learning_rates = history.get("learning_rate", history.get("lr"))
+        if learning_rates:
+            record["initial_learning_rate"] = float(learning_rates[0])
+        if self.model is not None and self.model.optimizer is not None:
+            record["optimizer"] = type(self.model.optimizer).__name__
+        return record
+
     @staticmethod
     def history_path(save_path: str) -> str:
         """Path of the history JSON of a model (`<model_name>_history.json` next to the model)."""
         return os.path.splitext(save_path)[0] + "_history.json"
 
-    def _save_history(self, save_path: str, current_epoch: int, epochs_to_train: int, probe_size: int) -> None:
+    def _save_history(self, save_path: str, current_epoch: int, epochs_to_train: int, batch_size: int,
+                      pipeline=None, compile_options: dict = None) -> None:
         """
         Writes `<model_name>_history.json`:
             seed, config, initial_epoch, epochs_trained, best_epoch, best_val_loss, stopped_early,
-            training_time_s, device, probe (size, top_k) and history: one list per Keras log (loss, crps, entropy,
-            ess, lr, ... and the val_ variants), g and the gradient/weight share outside the top-k (TrainingMonitor),
+            training_time_s, device, training (batch size, steps and usable samples per epoch, initial learning rate,
+            compile options), probe (size, top_k) and history: one list per Keras log (loss, crps, entropy, ess, lr,
+            ... and the val_ variants), g and the gradient/weight share outside the top-k (TrainingMonitor),
             epoch_time (TrainingTimer).
         Epoch numbers are cumulative and 1-based; `history` and `training_time_s` cover this session.
         Training times are wall-clock seconds (see TrainingTimer); they depend on the device and on other jobs
@@ -549,7 +576,8 @@ class Api:
             "stopped_early": n_epochs < epochs_to_train,
             "training_time_s": to_json(self.timer.total),
             "device": self._device_name(),
-            "probe": {"size": probe_size, "top_k": self.monitor.top_k,
+            "training": self._training_record(batch_size, pipeline, compile_options),
+            "probe": {"size": batch_size, "top_k": self.monitor.top_k,
                       "samples": "evenly spaced over the training samples, inference mode"},
             "history": history,
         }
