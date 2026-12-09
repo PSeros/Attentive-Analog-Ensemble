@@ -1,5 +1,6 @@
 import os
 import json
+import numpy as np
 import tensorflow as tf
 from typing import Tuple, List, Union
 from a2e.io.config import ModelConfig
@@ -196,6 +197,7 @@ class Api:
             batch_size: int = 32,
             model_path: str = None,
             verbose: bool = True,
+            n_usable=None,
     ) -> List[tf.Tensor]:
         """
         Api around the cross-attention layer in trained models using retrieved observations
@@ -209,6 +211,8 @@ class Api:
             batch_size (int): Number of samples used per iterative step (Standard: 32).
             model_path (str): Path to load a trained model from if no model is loaded (optional).
             verbose (bool): If False mutes print statements.
+            n_usable (array, optional): Rolling archive: query i uses only the first n_usable[i] entries of the
+                archive, the others get the weight 0 (key mask). k must not exceed n_usable. Default: whole archive.
 
         Returns:
             - values (tf.Tensor): Corresponding values.
@@ -239,18 +243,29 @@ class Api:
         hist_embeddings = tf.expand_dims(hist_embeddings, 0)
         hist_observations = tf.expand_dims(hist_observations, 0)
 
-        # Create batched dataset
-        dataset = tf.data.Dataset.from_tensor_slices(current_embeddings).batch(batch_size)
+        # Create batched dataset (with the number of usable archive entries of each query for a rolling archive)
+        if n_usable is None:
+            dataset = tf.data.Dataset.from_tensor_slices(current_embeddings).batch(batch_size)
+        else:
+            counts = tf.constant(np.asarray(n_usable), dtype=tf.int32)
+            assert counts.shape[0] == current_embeddings.shape[0], "n_usable needs one entry per query."
+            dataset = tf.data.Dataset.from_tensor_slices((current_embeddings, counts)).batch(batch_size)
+        positions = tf.range(tf.shape(hist_embeddings)[1])[None, :]
 
         # Process each batch and collect results
         ensemble = []
         weights = []
         for batch in dataset:
+            key_mask = None
+            if n_usable is not None:
+                batch, batch_counts = batch
+                key_mask = positions < batch_counts[:, None]
             batch_size_current = tf.shape(batch)[0]
             # Broadcast historical data to match current batch size
             hist_emb_batch = tf.tile(hist_embeddings, (batch_size_current, 1, 1))
             hist_obs_batch = tf.tile(hist_observations, [batch_size_current] + [1] * (tf.rank(hist_observations).numpy() -1))
-            batch_ensemble, batch_weights = self.model.cross_attention(batch, hist_emb_batch, hist_obs_batch, k=k)
+            batch_ensemble, batch_weights = self.model.cross_attention(batch, hist_emb_batch, hist_obs_batch, k=k,
+                                                                       key_mask=key_mask)
             ensemble.append(batch_ensemble)
             weights.append(batch_weights)
         # Concatenate all results

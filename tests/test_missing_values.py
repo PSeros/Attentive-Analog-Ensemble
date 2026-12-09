@@ -7,6 +7,8 @@ Synthetic data with gaps; the masks are compared with a direct computation:
 - the normalization statistics come from the complete rows before the validation period
 - masked archive windows get the attention weight 0, the outputs, loss and gradients stay finite
 - evaluation_split marks the usable queries and archive windows, AnEn never selects incomplete analogs
+- rolling archive: each query uses the windows known at its issue time (rolling_archive, Api.retrieve with
+  n_usable, AnEn with the fourth input); the first query has the static archive
 
 Run from the repository root:
     .venv/bin/python -m unittest tests.test_missing_values -v
@@ -300,6 +302,80 @@ class TestEvaluation(unittest.TestCase):
             self.assertTrue(np.isfinite(self.f[centre - 1: centre + 2]).all(), f"analog at row {centre} incomplete")
         archive = np.asarray(inputs[1])
         np.testing.assert_allclose(model.feature_stds.numpy(), np.nanstd(archive, axis=0), rtol=1e-5)
+
+    def test_rolling_archive(self):
+        test_size = 30
+        split = a2e.io.evaluation_split(self.features, self.targets, self.config, test_size)
+        rolling = a2e.io.rolling_archive(self.features, self.targets, self.config, split)
+        n_static = len(split.archive_valid)
+        # First query: the static archive
+        self.assertEqual(rolling.archive.start, split.archive.start)
+        self.assertEqual(rolling.last_archive_row[0], split.last_archive_row)
+        np.testing.assert_array_equal(rolling.archive_valid[:n_static], split.archive_valid)
+        np.testing.assert_array_equal(np.asarray(rolling.y_h)[:n_static], np.asarray(split.y_h))
+        # Archive rows, values and validity
+        rows = np.arange(rolling.first_archive_row, rolling.last_archive_row[-1] + 1)
+        self.assertEqual(rolling.archive.stop - rolling.archive.start, len(rows))
+        np.testing.assert_array_equal(np.asarray(rolling.y_h), self.y[rows - FORESIGHT])
+        length = a2e.io.window_length(self.config)
+        np.testing.assert_array_equal(rolling.archive_valid, [self.usable(r, length) for r in rows])
+        # Query q (window ending in row r_q, issue time r_q): newest archive window r_q - max(time_to_target, 1)
+        counts = rolling.usable_counts()
+        for q in range(test_size):
+            r_q = split.first_query_row + q
+            last = rolling.last_archive_row[q]
+            self.assertEqual(last, r_q - max(TIME_TO_TARGET, 1))
+            self.assertLessEqual(last + TIME_TO_TARGET, r_q, "value of an archive window after the issue time")
+            self.assertEqual(counts[q], rolling.archive_valid[:last - rolling.first_archive_row + 1].sum())
+        self.assertEqual(counts[0], split.archive_valid.sum())
+
+    def test_retrieve_rolling(self):
+        api = a2e.io.Api(self.config)
+        api.model = a2e.factory.Factory(self.config).build_model(None, None, None)
+        rng = np.random.default_rng(1)
+        query = tf.constant(rng.normal(size=(6, 4)), tf.float32)
+        archive = tf.constant(rng.normal(size=(40, 4)), tf.float32)
+        y_h = tf.constant(rng.normal(size=(40,)), tf.float32)
+        counts = np.array([40, 10, 25, 33, 40, 12])
+        for k in (False, 5):
+            values, weights = api.retrieve(query, archive, y_h, k=k, batch_size=4, n_usable=counts)
+            full_values, full_weights = api.retrieve(query, archive, y_h, k=k, batch_size=4)
+            for i, n in enumerate(counts):
+                ref_values, ref_weights = api.retrieve(query[i:i + 1], archive[:n], y_h[:n], k=k)
+                if k:
+                    np.testing.assert_allclose(values[i].numpy(), ref_values[0].numpy(), rtol=1e-6)
+                    np.testing.assert_allclose(weights[i].numpy(), ref_weights[0].numpy(), rtol=1e-5, atol=1e-7)
+                else:
+                    np.testing.assert_allclose(weights[i, :n].numpy(), ref_weights[0].numpy(), rtol=1e-5, atol=1e-7)
+                    np.testing.assert_array_equal(weights[i, n:].numpy(), 0.0)
+                if n == 40:
+                    np.testing.assert_allclose(weights[i].numpy(), full_weights[i].numpy(), rtol=1e-6)
+
+    def test_anen_rolling_archive(self):
+        """Targets carry their row index: the analogs of each query lie in its rolling archive."""
+        settings = SimpleNamespace(seq_len=3, foresight=1, time_to_target=2, d_vars=2)
+        rows = np.arange(len(self.y), dtype=np.float32)
+        targets = np.where(np.isfinite(self.y), rows, np.nan)[:, None]
+        test_size = 30
+        split = a2e.io.evaluation_split(self.features, targets, settings, test_size=test_size)
+        static = a2e.io.anen_inputs(self.features, targets, split, temporal_window=1)
+        rolling = a2e.io.anen_inputs(self.features, targets, split, temporal_window=1, rolling=True)
+        # First query: the historical windows of the static archive
+        self.assertEqual(int(rolling[3][0]), len(static[1]) - 2)
+        model = a2e.model.AnEn(n_analogs=20, temporal_window=1)
+        model.build(tuple(np.shape(x) for x in static))
+        static_values = model(static).numpy()
+        static_stds = model.feature_stds.numpy()
+        values = model(rolling).numpy()
+        np.testing.assert_allclose(model.feature_stds.numpy(), static_stds, rtol=1e-6)
+        valid = split.query_valid
+        self.assertTrue(valid[0])
+        np.testing.assert_array_equal(values[0], static_values[0])
+        last_rows = split.last_archive_row + np.arange(test_size)
+        for q in np.flatnonzero(valid):
+            # The window with centre row c ends in row c + 1 and must lie in the archive of query q
+            self.assertTrue((values[q].astype(int) + 1 <= last_rows[q]).all(), f"query {q}")
+        self.assertFalse(np.array_equal(values[valid], static_values[valid]), "no analog from the evaluation period")
 
 
 if __name__ == "__main__":

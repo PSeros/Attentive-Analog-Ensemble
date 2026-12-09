@@ -19,6 +19,10 @@ class AnEn(tf.keras.Model):
     Missing values (NaN): historical windows with a missing forecast or observation are never selected as analogs,
     and the feature standard deviations use the finite values. The ensembles of current windows with missing values
     are undefined; remove them with `EvaluationSplit.query_valid`.
+
+    Rolling archive (fourth input, `a2e.io.anen_inputs(..., rolling=True)`): current window q selects its analogs
+    among the first n_usable[q] historical windows. The feature standard deviations then come from the historical
+    rows of the first current window, as with its static archive.
     """
 
     def __init__(self,
@@ -176,18 +180,23 @@ class AnEn(tf.keras.Model):
             - [0] x_t: current forecast (batch_size, time_steps, features)
             - [1] x_h: historical forecasts (n_historical, time_steps, features)
             - [2] y_h: historical observations (n_historical, output_features)
+            - [3] n_usable (optional): number of historical windows each current window may use (n_current_windows,)
 
         Returns:
             analog_ensemble: (n_current_windows, n_analogs, output_features)
         """
-        x_t, x_h, y_h = inputs
+        x_t, x_h, y_h = inputs[:3]
+        n_usable = tf.cast(inputs[3], tf.int32) if len(inputs) > 3 else None
         tf.debugging.assert_greater_equal(
             x_t.shape[0], self.window_size,
             message=f"current_forecast first dim has to be at least {self.window_size}"
         )
 
-        # Update feature statistics from historical data
-        self.compute_feature_statistics(x_h)
+        # Update feature statistics from historical data (rolling archive: rows of the first current window)
+        if n_usable is None:
+            self.compute_feature_statistics(x_h)
+        else:
+            self.compute_feature_statistics(x_h[: int(n_usable[0]) + self.window_size - 1])
 
         # Create temporal windows
         x_t = self.create_temporal_windows(x_t)
@@ -201,12 +210,16 @@ class AnEn(tf.keras.Model):
         h_valid = tf.reduce_all(tf.math.is_finite(x_h), axis=[1, 2]) & tf.reduce_all(
             tf.reshape(tf.math.is_finite(y_h), [tf.shape(y_h)[0], -1]), axis=-1)
         h_valid = tf.expand_dims(h_valid, 0)
+        positions = tf.range(tf.shape(x_h)[0])[None, :]
 
         # Dissimilarity (AnEn equation) and analog selection, in chunks of current windows (rows are independent)
         ensembles = []
         for start in range(0, x_t.shape[0], self.chunk_size):
             dissimilarity = self.compute_dissimilarity_matrix(x_t[start:start + self.chunk_size], x_h)
-            dissimilarity = tf.where(h_valid, dissimilarity, tf.constant(np.inf, dtype=dissimilarity.dtype))
+            valid = h_valid
+            if n_usable is not None:
+                valid = valid & (positions < n_usable[start:start + self.chunk_size, None])
+            dissimilarity = tf.where(valid, dissimilarity, tf.constant(np.inf, dtype=dissimilarity.dtype))
             ensembles.append(self.select_analogs(dissimilarity, y_h))
         analog_ensemble = tf.concat(ensembles, axis=0)
 

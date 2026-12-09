@@ -213,8 +213,71 @@ def evaluation_split(
     )
 
 
+@dataclass(frozen=True)
+class RollingArchive:
+    """
+    Archive that grows with the queries of an EvaluationSplit: each query uses every archive window whose value is
+    known at its own issue time, i.e. the static archive of the split and the windows of the evaluation period
+    before the query. The rule is that of `evaluation_split` applied to each query: the archive windows of the query
+    ending in row r_q end in rows up to r_q - max(time_to_target, 1).
+
+    Attributes:
+        archive: Slice of the embeddings used as archive keys, up to the newest archive window of the last query.
+        y_h: Ensemble value of each archive window, shape (n_archive,).
+        archive_valid: Usable archive windows, bool, shape (n_archive,) (rule of `evaluation_split`).
+        first_archive_row: Row of `features` in which the oldest archive window ends.
+        last_archive_row: Row of `features` in which the newest archive window of each query ends, shape
+            (n_queries,); the first entry is `EvaluationSplit.last_archive_row` (static archive).
+    """
+    archive: slice
+    y_h: tf.Tensor
+    archive_valid: np.ndarray
+    first_archive_row: int
+    last_archive_row: np.ndarray
+
+    def usable_counts(self) -> np.ndarray:
+        """
+        Number of usable archive windows of each query, shape (n_queries,): query q uses the first usable_counts[q]
+        of the usable windows (`archive_valid`), in the order of the archive.
+        """
+        counts = np.cumsum(self.archive_valid)
+        return counts[self.last_archive_row - self.first_archive_row]
+
+
+def rolling_last_archive_rows(split: EvaluationSplit) -> np.ndarray:
+    """Row of the newest archive window of each query of `split` with a rolling archive, shape (n_queries,)."""
+    return split.last_archive_row + np.arange(int(split.y_t.shape[0]))
+
+
+def rolling_archive(features: tf.Tensor, targets: tf.Tensor, config, split: EvaluationSplit) -> RollingArchive:
+    """
+    Rolling archive for the queries of `split` (see RollingArchive). The archive of the first query is the static
+    archive of `split`.
+
+    Args:
+        features, targets, config: as for `evaluation_split`, which created `split`.
+        split: Output of `evaluation_split`.
+    """
+    seq_len, fs = config.seq_len, config.foresight
+    offset = seq_len - 1  # embedding j <-> window ending in row j + seq_len - 1
+    first_archive_row = split.archive.start + offset
+    last_rows = rolling_last_archive_rows(split)
+    newest = int(last_rows[-1])
+    y = targets[:, 0] if len(targets.shape) == 2 else targets
+    window_valid = valid_windows(finite_rows(features), window_length(config))
+    value_valid = finite_rows(y)
+    archive_rows = np.arange(first_archive_row, newest + 1)
+    return RollingArchive(
+        archive=slice(first_archive_row - offset, newest - offset + 1),
+        y_h=y[first_archive_row - fs: newest - fs + 1],
+        archive_valid=window_valid[archive_rows] & value_valid[archive_rows - fs],
+        first_archive_row=first_archive_row,
+        last_archive_row=last_rows,
+    )
+
+
 def anen_inputs(features: tf.Tensor, targets: tf.Tensor, split: EvaluationSplit,
-                temporal_window: int) -> List[tf.Tensor]:
+                temporal_window: int, rolling: bool = False) -> List[tf.Tensor]:
     """
     Inputs of `a2e.model.AnEn` for the queries and the archive of `split`.
 
@@ -224,16 +287,22 @@ def anen_inputs(features: tf.Tensor, targets: tf.Tensor, split: EvaluationSplit,
     AnEn skips archive windows with missing values; the ensembles of queries with missing values are undefined and
     are removed with `split.query_valid`.
 
+    With `rolling`, the archive grows with the queries as in `rolling_archive`: the archive inputs reach the newest
+    archive window of the last query, and a fourth input gives the number of historical windows each query may use
+    (historical window j ends in row j + 2 temporal_window).
+
     Returns:
-        [current features, archive features, archive targets] for `AnEn(...)(inputs)`.
+        [current features, archive features, archive targets] for `AnEn(...)(inputs)`, with `rolling` and the number
+        of usable historical windows per query, shape (n_queries,).
     """
     if temporal_window != split.foresight:
         raise ValueError(f"temporal_window ({temporal_window}) must equal foresight ({split.foresight}).")
     width = 2 * temporal_window
     n_queries = int(split.y_t.shape[0])
     first = split.first_query_row - width
-    return [
-        features[first: split.first_query_row + n_queries],
-        features[: split.last_archive_row + 1],
-        targets[: split.last_archive_row + 1],
-    ]
+    current = features[first: split.first_query_row + n_queries]
+    if not rolling:
+        return [current, features[: split.last_archive_row + 1], targets[: split.last_archive_row + 1]]
+    last_rows = rolling_last_archive_rows(split)
+    newest = int(last_rows[-1])
+    return [current, features[: newest + 1], targets[: newest + 1], (last_rows - width + 1).astype(np.int32)]

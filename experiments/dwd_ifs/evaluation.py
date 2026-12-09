@@ -5,6 +5,10 @@ anen_metrics.py, anen_fs_metrics.py, baselines_metrics.py and deepanalog_metrics
 Queries: target times from 2025-01-01 00:00 to 2025-12-31 22:00 with an observed target (StationData.test_queries),
 the same for all models. Archive: all earlier windows whose value is known at the issue time of the first query,
 without windows with missing observations (a2e.io.evaluation_split).
+Rolling archive (option --rolling, models <model>_rolling): each query uses all windows whose value is known at its
+own issue time, i.e. the static archive and the windows of 2025 before it (a2e.io.rolling_archive; key mask for A2E
+and CA2E, mask of the historical windows for AnEn). The first query has the static archive. AnEn keeps the predictor
+standard deviations of the static archive.
 A2E, CA2E: softmax-weighted top-k of the attention weights, k = 100 (option --k). The model of a folder is found with
 any similarity metric (cosine similarity, scaled dot product). CA2E embeds with the location
 index of the station in the model (StationData.location_index). Models trained with a tag (option --tag) are written
@@ -49,16 +53,21 @@ def load_api(paths) -> a2e.io.Api:
     return api
 
 
-def model_ensemble(api, data, station, k: int = K) -> Ensemble:
+def model_ensemble(api, data, station, k: int = K, rolling: bool = False) -> Ensemble:
+    """Ensembles of the common test queries; `rolling`: archive up to the issue time of each query."""
     config = api.config
     features, targets, split = data.test_split(config, station)
     queries = data.test_queries(split, station)
     location = data.location_index(config, station) if config.model_type == "CA2E" else None
     embeddings = api.embed(features, verbose=False, location=location)
     query = tf.gather(embeddings[split.query], queries)
-    archive = tf.boolean_mask(embeddings[split.archive], split.archive_valid)
-    y_h = tf.boolean_mask(split.y_h, split.archive_valid)
-    values, weights = api.retrieve(query, archive, y_h, k=k)
+    archive_split, n_usable = split, None
+    if rolling:
+        archive_split = a2e.io.rolling_archive(features, targets, config, split)
+        n_usable = archive_split.usable_counts()[queries]
+    archive = tf.boolean_mask(embeddings[archive_split.archive], archive_split.archive_valid)
+    y_h = tf.boolean_mask(archive_split.y_h, archive_split.archive_valid)
+    values, weights = api.retrieve(query, archive, y_h, k=k, n_usable=n_usable)
     return Ensemble(values, weights, split, queries)
 
 
@@ -75,17 +84,18 @@ def anen_test_split(data, station):
     return features, targets, split, data.test_queries(split, station)
 
 
-def anen_ensemble(data, station, weights=None, k: int = K) -> Ensemble:
+def anen_ensemble(data, station, weights=None, k: int = K, rolling: bool = False) -> Ensemble:
     """
     AnEn ensembles of the common test queries.
 
     Args:
         weights: Predictor weights in the order of data.variables (AnEn_Train.py), default 1 for every predictor.
         k: Number of analogs.
+        rolling: Archive up to the issue time of each query (a2e.io.anen_inputs).
     """
     features, targets, split, queries = anen_test_split(data, station)
     window = ANEN_WINDOW["foresight"]
-    inputs = a2e.io.anen_inputs(features, targets, split, temporal_window=window)
+    inputs = a2e.io.anen_inputs(features, targets, split, temporal_window=window, rolling=rolling)
     model = a2e.model.AnEn(n_analogs=k, temporal_window=window, chunk_size=ANEN_CHUNK_SIZE)
     model.build(tuple(x.shape for x in inputs))
     if weights is not None:
@@ -175,12 +185,16 @@ def trained_paths(model_type: str, tag=None, station=None):
     return model_paths(model_type, names[0], station, tag) if names else None
 
 
-def model_label(model_type: str, tag=None, k: int = K) -> str:
-    """Model name in the metric CSV and the per-sample folder: A2E, A2E_<tag>, A2E_<tag>_k<k> (k other than K)."""
-    return model_type + (f"_{tag.replace('/', '_')}" if tag else "") + (f"_k{k}" if k != K else "")
+def model_label(model_type: str, tag=None, k: int = K, rolling: bool = False) -> str:
+    """
+    Model name in the metric CSV and the per-sample folder: A2E, A2E_<tag>, A2E_<tag>_k<k> (k other than K), with
+    the suffix _rolling for the rolling archive.
+    """
+    return (model_type + (f"_{tag.replace('/', '_')}" if tag else "") + (f"_k{k}" if k != K else "")
+            + ("_rolling" if rolling else ""))
 
 
-def evaluate(model_type: str, argv=None, tag=None, k: int = K):
+def evaluate(model_type: str, argv=None, tag=None, k: int = K, rolling: bool = False):
     """
     Scores of `model_type` (A2E: model per station, CA2E: one model) and of the raw IFS forecast.
 
@@ -188,11 +202,12 @@ def evaluate(model_type: str, argv=None, tag=None, k: int = K):
         argv: station IDs (default: the command line, all stations if empty)
         tag: models in Trained_Models/<model type>/<tag>/ (A2E_Train.py --tag)
         k: ensemble members (softmax top-k)
+        rolling: archive up to the issue time of each query (module docstring)
     """
     for gpu in tf.config.list_physical_devices("GPU"):
         tf.config.experimental.set_memory_growth(gpu, True)   # GPU memory as needed (other runs on the GPU)
     data = StationData()
-    label = model_label(model_type, tag, k)
+    label = model_label(model_type, tag, k, rolling)
     results = {label: {}, "IFS": {}}
     api = None
     if model_type == "CA2E":
@@ -213,7 +228,7 @@ def evaluate(model_type: str, argv=None, tag=None, k: int = K):
             print(f"Station {station}: not among the stations of the CA2E model, skipped")
             continue
 
-        ensemble = model_ensemble(api, data, station, k)
+        ensemble = model_ensemble(api, data, station, k, rolling)
         results[label][station] = score(label, station, data, ensemble)
         if "wind_speed_10m" in data.variables:
             results["IFS"][station] = score("IFS", station, data, ifs_ensemble(data, station, ensemble))
@@ -226,11 +241,13 @@ def evaluate(model_type: str, argv=None, tag=None, k: int = K):
 
 
 def main(model_type: str):
-    """Command line of a2e_metrics.py and ca2e_metrics.py: station IDs, --tag, --k."""
+    """Command line of a2e_metrics.py and ca2e_metrics.py: station IDs, --tag, --k, --rolling."""
     import argparse
     parser = argparse.ArgumentParser(description=f"Evaluation of {model_type} on the test period.")
     parser.add_argument("stations", nargs="*", help="station IDs, default all stations")
     parser.add_argument("--tag", default=None, help="models trained with this tag (Trained_Models/<model>/<tag>/)")
     parser.add_argument("--k", type=int, default=K, help=f"ensemble members (softmax top-k), default {K}")
+    parser.add_argument("--rolling", action="store_true",
+                        help="archive up to the issue time of each query (model <model>_rolling)")
     args = parser.parse_args()
-    evaluate(model_type, args.stations, tag=args.tag, k=args.k)
+    evaluate(model_type, args.stations, tag=args.tag, k=args.k, rolling=args.rolling)
