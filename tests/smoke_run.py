@@ -100,10 +100,12 @@ def child(output_dir: Path, module: str, args):
     import tensorflow as tf
     import a2e
     from a2e.pipeline.base import BaseTrainingPipeline
+    from a2e.pipeline.a2e import A2EPipeline
 
     # Few steps per epoch, small batches, 2 epochs; trainable weights of every epoch for the best-epoch check
-    BaseTrainingPipeline.get_train_steps = lambda self: TRAIN_STEPS
-    BaseTrainingPipeline.get_test_steps = lambda self: TEST_STEPS
+    for pipeline_class in (BaseTrainingPipeline, A2EPipeline):  # A2EPipeline: also CA2E
+        pipeline_class.get_train_steps = lambda self: TRAIN_STEPS
+        pipeline_class.get_test_steps = lambda self: TEST_STEPS
 
     class WeightRecorder(tf.keras.callbacks.Callback):
         def __init__(self, path):

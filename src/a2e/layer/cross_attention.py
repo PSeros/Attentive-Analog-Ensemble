@@ -13,6 +13,31 @@ SIMILARITY_METRICS = {
 # Bounded similarities, scaled by the learned temperature g
 TEMPERATURE_METRICS = ["cosine_similarity", "pearson_correlation"]
 
+
+def _pairwise_cosine_similarity(queries, keys):
+    return tf.matmul(tf.nn.l2_normalize(queries, axis=-1), tf.nn.l2_normalize(keys, axis=-1), transpose_b=True)
+
+
+def _pairwise_pearson_correlation(queries, keys):
+    queries = tf.subtract(queries, tf.reduce_mean(queries, axis=-1, keepdims=True))
+    keys = tf.subtract(keys, tf.reduce_mean(keys, axis=-1, keepdims=True))
+    return _pairwise_cosine_similarity(queries, keys)
+
+
+def _pairwise_scaled_dot_product(queries, keys):
+    similarity = tf.matmul(queries, keys, transpose_b=True)
+    return tf.divide(similarity, tf.sqrt(tf.cast(queries.get_shape()[-1], tf.float32)))
+
+
+# Similarity of every query with every key, queries (..., Q, d) and keys (..., K, d) -> (..., Q, K), with the values
+# of SIMILARITY_METRICS for each pair. A2E and CA2E compute the scores of a series this way and gather the archive
+# windows of each query from them. euclidean_distance is not listed: A2E gathers the keys for it.
+PAIRWISE_SIMILARITY = {
+    'cosine_similarity': _pairwise_cosine_similarity,
+    'pearson_correlation': _pairwise_pearson_correlation,
+    'scaled_dot_product': _pairwise_scaled_dot_product,
+}
+
 # Logit of masked archive windows (missing values): their softmax weight underflows to 0 and they get no gradient.
 # A finite value keeps the softmax finite if all windows of a sample are masked.
 MASKED_SCORE = -1e9
@@ -129,14 +154,31 @@ class CrossAttention(tf.keras.layers.Layer):
         Returns:
             similarity of shape (batch_size, lookback)
         """
-        similarity = self.similarity_func(query, keys)              # shape (batch, lookback)
+        return self.scale(self.similarity_func(query, keys))       # shape (batch, lookback)
+
+    def pairwise_scores(self, queries, keys):
+        """
+        Attention logits of every query with every key (PAIRWISE_SIMILARITY), scaled by g like `scores`.
+
+        Args:
+            queries: Tensor of shape (..., n_queries, d_model)
+            keys: Tensor of shape (..., n_keys, d_model)
+
+        Returns:
+            logits of shape (..., n_queries, n_keys)
+        """
+        if self.similarity_metric not in PAIRWISE_SIMILARITY:
+            raise ValueError(f"No pairwise form of {self.similarity_metric}.")
+        return self.scale(PAIRWISE_SIMILARITY[self.similarity_metric](queries, keys))
+
+    def scale(self, similarity):
+        """Temperature of TEMPERATURE_METRICS: g · s, s / τ or s / exp(log τ) (g_param). Other metrics unchanged."""
         if self.similarity_metric in TEMPERATURE_METRICS:
             if self.g_param == "tau":
-                similarity = tf.divide(similarity, self.g_weight)
-            elif self.g_param == "log_tau":
-                similarity = tf.multiply(similarity, tf.exp(-self.g_weight))
-            else:
-                similarity = tf.multiply(similarity, self.g) # Scales the similarity
+                return tf.divide(similarity, self.g_weight)
+            if self.g_param == "log_tau":
+                return tf.multiply(similarity, tf.exp(-self.g_weight))
+            return tf.multiply(similarity, self.g) # Scales the similarity
         return similarity
 
     def call(self, query, keys, values, k=False, key_mask=None):
@@ -151,7 +193,21 @@ class CrossAttention(tf.keras.layers.Layer):
         Returns:
             attention_scores: The computed attention-scores of shape (batch_size, lookback) or (batch_size, k)
         """
-        similarity = self.scores(query, keys)                       # shape (batch, lookback)
+        return self.attend(self.scores(query, keys), values, k=k, key_mask=key_mask)
+
+    def attend(self, similarity, values, k=False, key_mask=None):
+        """
+        Values and attention weights from the logits `similarity` (output of `scores` or `pairwise_scores`).
+
+        Args:
+            similarity: Logits of shape (batch_size, lookback)
+            values: Value Tensor of shape (batch_size, lookback)
+            k: Number of retrieved values (top-k), False for all
+            key_mask: Optional bool Tensor of shape (batch_size, lookback), see `call`
+
+        Returns:
+            values, weights of shape (batch_size, lookback) or (batch_size, k)
+        """
         if key_mask is not None:
             similarity = tf.where(tf.cast(key_mask, tf.bool), similarity,
                                   tf.constant(MASKED_SCORE, dtype=similarity.dtype))

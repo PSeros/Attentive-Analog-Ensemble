@@ -142,8 +142,11 @@ class TrainingMonitor(Callback):
 
     def probe(self):
         """Gradient and weight share outside the top-k on the probe batch."""
-        z_c, z_h, y_h, m_h = self.model.encode(self.probe_inputs)
-        s = self.model.cross_attention.scores(z_c, z_h)                  # (batch, n_archive)
+        if hasattr(self.model, "attention_logits"):                     # A2E, CA2E
+            s, y_h, m_h = self.model.attention_logits(self.probe_inputs)
+        else:
+            z_c, z_h, y_h, m_h = self.model.encode(self.probe_inputs)
+            s = self.model.cross_attention.scores(z_c, z_h)              # (batch, n_archive)
         if m_h is not None:
             s = tf.where(m_h, s, tf.constant(MASKED_SCORE, dtype=s.dtype))
         with tf.GradientTape() as tape:

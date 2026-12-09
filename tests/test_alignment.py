@@ -83,14 +83,30 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         self.check_archive(fc_last=x_h[keys, 0], obs_last=x_h[keys, 1] - 0.5,
                            members=y_h[keys, 0] - 0.5, issue_time=target - TIME_TO_TARGET)
 
+    @staticmethod
+    def raw_step(pipeline, features, targets, site, i):
+        """
+        Step for sample i of series `site` built by the pipeline from the raw (not normalized) series, in the layout
+        of a single sample: x_t = query window, x_h and y_h = the `lookback` rows from the oldest archive window on
+        (keys: windows ending at positions seq_len - 1 ... lookback - 1, values y_h[seq_len - 1:]), target y_t.
+        """
+        from a2e.pipeline.a2e import _shift_rows
+        x_s = tf.constant(pipeline._to_series(np.asarray(features)), tf.float32)
+        y_s = tf.constant(pipeline._to_series(_shift_rows(np.asarray(targets), FORESIGHT, 0.0)), tf.float32)
+        inputs, y_t = pipeline._create_step(x_s, y_s, pipeline._m_s, tf.constant([site]), tf.constant([[i]]))
+        idx, x_s, y_s, m_s = (np.asarray(v) for v in inputs[:4])
+        series, query, first_key = idx[0]
+        rows = slice(first_key, first_key + LOOKBACK)
+        x_t = x_s[series, query: query + SEQ_LEN]
+        return x_t, x_s[series, rows], y_s[series, rows], m_s[series, rows], np.asarray(y_t)[0], inputs
+
     def test_a2e_pipeline(self):
         config = make_config("A2E")
         x, y = raw_data()
         features, targets = a2e.io.build_features(x, y, config)
         pipeline = a2e.pipeline.A2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
-        dataset = pipeline._create_dataset(features, targets)
         for i in (0, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h, m_h), y_t = sample(dataset, i)
+            x_t, x_h, y_h, m_h, y_t, _ = self.raw_step(pipeline, features, targets, 0, i)
             self.check_sample(x_t, x_h, y_h, y_t)
             self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
 
@@ -100,14 +116,13 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         x, y = raw_data(n_locations)
         features, targets = a2e.io.build_features(x, y, config)
         pipeline = a2e.pipeline.CA2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
-        dataset = pipeline._create_dataset(features, targets)
-        for i in (0, 1, 2, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h, loc, m_h), y_t = sample(dataset, i)
-            self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
-            self.assertEqual(int(loc), i % n_locations, "CA2E order: all locations of a time step first")
-            offset = LOC_OFFSET * int(loc)
-            self.check_sample(np.asarray(x_t) - offset, np.asarray(x_h) - offset,
-                              np.asarray(y_h) - offset, np.asarray(y_t) - offset)
+        for loc in range(n_locations):
+            for i in (0, pipeline.num_samples_per_location // 2, pipeline.num_samples_per_location - 1):
+                x_t, x_h, y_h, m_h, y_t, inputs = self.raw_step(pipeline, features, targets, loc, i)
+                self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
+                self.assertEqual(int(inputs[4][0]), loc, "location ID of the series")
+                offset = LOC_OFFSET * loc
+                self.check_sample(x_t - offset, x_h - offset, y_h - offset, y_t - offset)
 
     def test_sa2e_pipeline(self):
         d_loc = 3

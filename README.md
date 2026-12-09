@@ -49,6 +49,8 @@ The query embedding attends to historical forecast embeddings. The resulting wei
 
 The base model for single-location probabilistic forecasting. It uses a Siamese encoder and a differentiable cross-attention retrieval layer.
 
+A2E and CA2E are trained with "encode once, query many": every training step encodes whole series once and takes the archive keys of each sample as rows of these shared embeddings. With the receptive field of the encoder equal to `seq_len`, every key equals the embedding of its archive window encoded on its own. Queries are encoded from their own windows. For cosine similarity, Pearson correlation and the scaled dot product, the logits of each query are computed against the whole encoded series and the archive windows of the query are gathered from them. `key_stride = n` uses every n-th archive window as key (default 1: all).
+
 ### CA2E
 
 Conditional A2E extends the embedding network with location embeddings, allowing a single model to generalize across multiple locations. This supports transfer learning across sites and makes it easier to add new locations later by learning only their latent representation.
@@ -130,7 +132,7 @@ The cross-attention layer supports multiple similarity metrics, including cosine
 
 ### `pipeline/`
 
-Builds training datasets and preprocessing workflows for the supported model types. The pipeline layer handles train/test splitting, normalization, and model-specific data preparation.
+Builds training datasets and preprocessing workflows for the supported model types. The pipeline layer handles train/test splitting, normalization, and model-specific data preparation. The normalization statistics are computed from the time steps before the validation period. A2E and CA2E steps hold whole series and the indices of `batch_size` samples into them (CA2E: the series of `sites_per_step` locations per step); SA2E and MiniA2E samples carry their own sliding windows.
 
 ### `io/`
 

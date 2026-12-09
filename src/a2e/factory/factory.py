@@ -6,12 +6,13 @@ from a2e.model.mini_a2e import MiniA2E
 from a2e.pipeline.a2e import A2EPipeline
 from a2e.pipeline.ca2e import CA2EPipeline
 from a2e.pipeline.sa2e import SA2EPipeline
+from a2e.pipeline.mini_a2e import MiniA2EPipeline
 from a2e.model.a2e import A2E
 from a2e.model.ca2e import CA2E
 from a2e.model.sa2e import SA2E
 
 PIPELINE_DISTRIBUTION = {
-    "MiniA2E": A2EPipeline,
+    "MiniA2E": MiniA2EPipeline,
     "A2E": A2EPipeline,
     "CA2E": CA2EPipeline,
     "SA2E": SA2EPipeline,
@@ -33,18 +34,17 @@ INPUT_SHAPE_CONFIGS: Dict[str, Callable[[ModelConfig], List[tuple]]] = {
     ]
     ,
     "A2E": lambda cfg: [
-            (None, cfg.seq_len, cfg.d_vars),          # current forecasts
-            (None, cfg.lookback, cfg.d_vars),         # historical forecasts
-            (None, cfg.lookback, 1),                  # historical observations
-            (None, cfg.lookback),                     # archive mask
-        ]
-    ,
+        (None, 3),                                    # query indices [series, query step, oldest key step]
+        (None, None, cfg.d_vars),                     # forecast series
+        (None, None, 1),                              # archive value of the window ending in each row
+        (None, None),                                 # archive mask of the window ending in each row
+    ],
     "CA2E": lambda cfg: [
-        (None, cfg.seq_len, cfg.d_vars),              # current forecasts
-        (None, cfg.lookback, cfg.d_vars),             # historical forecasts
-        (None, cfg.lookback, 1),                      # historical observations
-        (None,),                                      # location
-        (None, cfg.lookback),                         # archive mask
+        (None, 3),                                    # query indices [series, query step, oldest key step]
+        (None, None, cfg.d_vars),                     # forecast series per location
+        (None, None, 1),                              # archive value of the window ending in each row
+        (None, None),                                 # archive mask of the window ending in each row
+        (None,),                                      # location of each series
     ],
     "SA2E": lambda cfg: [
         (None, cfg.seq_len, cfg.d_loc, cfg.d_vars),   # current forecasts

@@ -35,8 +35,13 @@ class ModelConfig:
     # or "log_tau" (similarity / exp(w), w = log τ)
     g_param: str = "g"
 
+    # A2E and CA2E: every n-th archive window of a sample as key (None or 1: all windows)
+    key_stride: Optional[int] = None
+
     # CA2E specific parameters
     max_locations: Optional[int] = None
+    location_ids: Optional[List[str]] = None  # IDs of the locations in the order of the location index (optional)
+    sites_per_step: Optional[int] = None      # location series per training step (default 1)
 
     # SA2E specific parameters
     d_loc: Optional[int] = None
