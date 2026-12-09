@@ -1,2 +1,12 @@
 .idea
 __pycache__
+# DWD/IFS dataset file (a2e-data project, scripts/a2e_export.py)
+experiments/data/dwd_ifs/
+# rsync between laptop and server (local helper and its server settings)
+/sync.sh
+/.env
+# Results of the DWD/IFS experiments and logs (fetched from the server with sync.sh)
+experiments/dwd_ifs/Trained_Models/
+experiments/dwd_ifs/evaluation/
+experiments/dwd_ifs/speed/
+/logs/
