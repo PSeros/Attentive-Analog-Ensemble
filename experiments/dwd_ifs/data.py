@@ -2,8 +2,8 @@
 DWD station observations and ECMWF IFS HRES forecasts at the stations, prepared for training and evaluation.
 
 The dataset file is written by the a2e-data project (scripts/a2e_export.py). Copy it to
-experiments/data/dwd_ifs/dwd_ifs_hres.npz or set the environment variable A2E_DWD_IFS_FILE. It holds, for every
-station and the full hours from 1 January 2017 00 UTC to 31 December 2025 23 UTC:
+experiments/data/dwd_ifs/dwd_ifs_hres.npz or set the environment variable A2E_DWD_IFS_FILE. It holds, for 69
+stations and the full hours from 1 January 2017 00 UTC to 31 December 2024 23 UTC:
 - observations: 10 m wind speed in m/s, DWD 10-minute mean FF_10 at the full hour, NaN where missing
 - forecasts: IFS HRES from the Open-Meteo Historical Forecast API at the nearest grid point, 16 variables
   (wind speed and u/v components at 10 m and 100 m, gusts, 2 m temperature and dew point, mean sea level
@@ -11,13 +11,13 @@ station and the full hours from 1 January 2017 00 UTC to 31 December 2025 23 UTC
 
 Periods of the target times t (UTC):
     archive      2017-2018: the first `lookback` hours (two years) only serve as archive of the first samples
-    training     2019-01-01 04:00 to 2023-12-31 23:00
-    validation   2024 (early stopping and checkpoint: `test_size` of Api.train)
-    test         2025-01-01 00:00 to 2025-12-31 22:00 (evaluation only)
+    training     2019-01-01 04:00 to 2022-12-31 23:00
+    validation   2023 (early stopping and checkpoint: `test_size` of Api.train)
+    test         2024-01-01 00:00 to 2024-12-31 22:00 (evaluation only)
 Training uses the data before the test period, so the test period does not enter training, early stopping or
 normalization. The normalization statistics are computed from the time steps before the validation period. In the
-evaluation, the archive holds all earlier windows whose value is known at the issue time of the first test query
-(a2e.io.evaluation_split).
+evaluation, the archive of each test query holds all earlier windows whose value is known at its issue time (rolling
+archive: a2e.io.evaluation_split, a2e.io.rolling_archive; experiments/dwd_ifs/evaluation.py).
 
 Missing observations are masked by the a2e package: training samples without target are not used, archive windows
 without value get the weight 0 (training) or are removed (evaluation).
@@ -29,6 +29,9 @@ Usage:
         api.train(forecasts=features, observations=targets, test_size=validation_fraction, ...)
 
     features, targets, validation_fraction = data.training_inputs(config, stations)   # CA2E: (time, stations, ...)
+
+    features, targets, validation_fraction = data.training_inputs(config, station)    # SA2E: (time, d_loc, ...),
+                                                    # locations config.location_ids (the station and its neighbours)
 
     features, targets, split = data.test_split(config, station)                 # evaluation of one station
     queries = data.test_queries(split, station)
@@ -45,15 +48,15 @@ import numpy as np
 import pandas as pd
 import a2e
 
-from ..project_paths import DATA_DIR, PROJECT_ROOT, ModelPathBundle
+from .paths import DATA_DIR, PROJECT_ROOT, ModelPathBundle
 
 DWD_IFS_FILE = DATA_DIR / "dwd_ifs" / "dwd_ifs_hres.npz"
 DWD_IFS_DIR = PROJECT_ROOT / "dwd_ifs"
 TRAINED_MODELS_DIR = DWD_IFS_DIR / "Trained_Models"
 EVALUATION_DIR = DWD_IFS_DIR / "evaluation"
 
-VALIDATION_START = "2024-01-01"
-TEST_START = "2025-01-01"
+VALIDATION_START = "2023-01-01"
+TEST_START = "2024-01-01"
 
 # Common test queries of all methods: target observed and complete forecasts in the longest input window
 # (seq_len and receptive field 76 of the A2E models)
@@ -127,7 +130,7 @@ class StationData:
         return self.stations.index.get_loc(str(station))
 
     def stations_from_argv(self, argv=None) -> list[str]:
-        """Station IDs from the command line (e.g. `00282 00298`), default all stations of the dataset."""
+        """Station IDs from the command line (e.g. `00298 00342`), default all stations of the dataset."""
         argv = sys.argv[1:] if argv is None else argv
         if not argv:
             return self.station_ids
@@ -135,6 +138,33 @@ class StationData:
         if unknown:
             raise SystemExit(f"Stations not in the dataset: {' '.join(unknown)}")
         return list(argv)
+
+    def nearest_stations(self, station: str, n: int) -> list[str]:
+        """
+        The n stations of the dataset nearest to `station`, nearest first: great-circle distance between their IFS
+        grid points (cell_lat, cell_lon), the points of the forecasts.
+        """
+        if not 0 <= n < len(self.stations):
+            raise ValueError(f"{n} neighbours requested, the dataset has {len(self.stations)} stations.")
+        distance = self.grid_distances_km(station).drop(str(station))
+        return list(distance.sort_values(kind="stable").index[:n])
+
+    def grid_distances_km(self, station: str) -> pd.Series:
+        """Great-circle distance in km from the IFS grid point of `station` to the grid points of all stations."""
+        lat, lon = np.radians(self.stations["cell_lat"].to_numpy()), np.radians(self.stations["cell_lon"].to_numpy())
+        i = self.position(station)
+        a = np.sin((lat - lat[i]) / 2) ** 2 + np.cos(lat[i]) * np.cos(lat) * np.sin((lon - lon[i]) / 2) ** 2
+        return pd.Series(2 * 6371.0 * np.arcsin(np.sqrt(a)), index=self.stations.index, name="distance_km")
+
+    @staticmethod
+    def spatial_locations(config, station: str) -> list[str]:
+        """Stations of the location axis of an SA2E model: config.location_ids, the station itself first."""
+        ids = config.location_ids
+        if not ids or ids[0] != str(station):
+            raise ValueError(f"SA2E needs config.location_ids starting with the station {station}, got {ids}.")
+        if len(ids) != config.d_loc:
+            raise ValueError(f"config.location_ids has {len(ids)} stations, config.d_loc is {config.d_loc}.")
+        return list(ids)
 
     def location_index(self, config, station: str) -> int:
         """Location index of a station in a CA2E model: position in config.location_ids (stations of the training)."""
@@ -147,18 +177,23 @@ class StationData:
     def inputs(self, config, station, end: int | None = None):
         """
         Features and targets (a2e.io.build_features) from the raw rows before `end`, for one station
-        (time, d_vars) or for a list of stations (time, stations, d_vars). With an observation channel only if
-        config.d_vars exceeds the number of forecast variables.
+        (time, d_vars) or for a list of stations (time, stations, d_vars). SA2E (config.model_type): features of the
+        stations of config.location_ids (time, d_loc, d_vars), the station itself first, targets of the station
+        (time, 1). With an observation channel only if config.d_vars exceeds the number of forecast variables.
         """
-        s = self.position(station) if isinstance(station, str) else [self.position(x) for x in station]
         observation_inputs = config.d_vars > self.n_variables
+        if getattr(config, "model_type", None) == "SA2E":
+            s = [self.position(x) for x in self.spatial_locations(config, station)]
+            return a2e.io.build_features(self.forecasts[:end, s], self.observations[:end, s], config,
+                                         target_location=0, observation_inputs=observation_inputs)
+        s = self.position(station) if isinstance(station, str) else [self.position(x) for x in station]
         return a2e.io.build_features(self.forecasts[:end, s], self.observations[:end, s], config,
                                      observation_inputs=observation_inputs)
 
     def training_inputs(self, config, station):
         """
         Features and targets for Api.train from the data before the test period, and the validation fraction, for
-        one station (A2E) or a list of stations (CA2E).
+        one station (A2E, SA2E) or a list of stations (CA2E).
 
         Sample i of the A2E pipeline has the target time t = i + lookback + 2 time_to_target (raw rows), per
         station. The validation samples are those with t in the validation period. `validation_fraction` gives
@@ -179,13 +214,29 @@ class StationData:
     def test_split(self, config, station: str):
         """
         Features and targets of the whole period and the evaluation split of the test period: queries with target
-        times from test_start to the last hour with a forecast for t + foresight, archive before them.
+        times from test_start to the last hour with a forecast for t + foresight, static archive before them (the
+        rolling archive of the evaluation starts with it: a2e.io.rolling_archive).
 
         Returns:
             features, targets, a2e.io.EvaluationSplit
         """
         features, targets = self.inputs(config, station)
         first_query_row = self.time_index.get_loc(self.test_start) - config.time_to_target
+        test_size = int(features.shape[0]) - first_query_row
+        return features, targets, a2e.io.evaluation_split(features, targets, config, test_size)
+
+    def validation_split(self, config, station: str):
+        """
+        Features and targets of the rows before the test period and the evaluation split of the validation period:
+        queries with target times from validation_start to the last hour with a forecast for t + foresight before
+        test_start, static archive before them (rolling archive: a2e.io.rolling_archive). Rows of the test period
+        are not read.
+
+        Returns:
+            features, targets, a2e.io.EvaluationSplit
+        """
+        features, targets = self.inputs(config, station, end=self.time_index.get_loc(self.test_start))
+        first_query_row = self.time_index.get_loc(self.validation_start) - config.time_to_target
         test_size = int(features.shape[0]) - first_query_row
         return features, targets, a2e.io.evaluation_split(features, targets, config, test_size)
 

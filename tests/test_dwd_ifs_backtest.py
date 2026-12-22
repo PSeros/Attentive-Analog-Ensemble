@@ -4,8 +4,8 @@ Evaluation over the whole series (experiments.dwd_ifs.backtest) on the synthetic
 
 Conditions:
 - AnEn with the queries from an earlier start: in the test period the ensembles equal those of the evaluation of the
-  test period with the rolling archive (evaluation.anen_ensemble(..., rolling=True)), including the predictor
-  standard deviations of the static test archive
+  test period (evaluation.anen_ensemble, rolling archive), including the predictor standard deviations of the archive
+  of the first test query
 - every analog value is known at the issue time t - 2 of its own query
 - yearly scores: one row per station, model and year with the period of the year
 
@@ -38,7 +38,7 @@ class TestBacktestAnEn(unittest.TestCase):
         cls.data = StationData(path, validation_start=VALIDATION_START, test_start=TEST_START)
         cls.data.observations[cls.data.time_index.get_loc(pd.Timestamp(MISSING_ARCHIVE, tz="UTC")), 0, 0] = np.nan
         cls.test_start = cls.data.test_start
-        cls.reference = anen_ensemble(cls.data, "00090", rolling=True)
+        cls.reference = anen_ensemble(cls.data, "00090")
         cls.data.test_start = pd.Timestamp(BACKTEST_START, tz="UTC")
         cls.ensemble = backtest.anen_ensemble(cls.data, "00090", cls.test_start)
         cls.data.test_start = cls.test_start
@@ -72,17 +72,17 @@ class TestYearlyScores(unittest.TestCase):
     def test_rows_and_periods(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            time = pd.date_range("2023-12-31 22:00", "2025-01-01 01:00", freq="h").values.astype("datetime64[s]")
+            time = pd.date_range("2022-12-31 22:00", "2024-01-01 01:00", freq="h").values.astype("datetime64[s]")
             n = len(time)
             (directory / "AnEn").mkdir()
-            np.savez(directory / "AnEn" / "AnEn_02429.npz", time=time, bias=np.ones(n), crps=np.arange(n, dtype=float),
+            np.savez(directory / "AnEn" / "AnEn_00704.npz", time=time, bias=np.ones(n), crps=np.arange(n, dtype=float),
                      scrps=np.zeros(n))
             with mock.patch.object(backtest, "BACKTEST_DIR", directory):
                 table = backtest.yearly_scores()
-        self.assertEqual(table.year.tolist(), [2023, 2024, 2025])
+        self.assertEqual(table.year.tolist(), [2022, 2023, 2024])
         self.assertEqual(table.period.tolist(), ["training", "validation", "test"])
         self.assertEqual(table.n.tolist(), [2, n - 4, 2])
-        self.assertTrue((table.station == "02429").all() and (table.model == "AnEn").all())
+        self.assertTrue((table.station == "00704").all() and (table.model == "AnEn").all())
         np.testing.assert_allclose(table.CRPS.tolist(), [0.5, np.mean(np.arange(2, n - 2)), n - 1.5])
 
 

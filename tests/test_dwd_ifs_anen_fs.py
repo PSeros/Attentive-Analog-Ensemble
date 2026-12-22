@@ -10,7 +10,11 @@ synthetic windows; conditions:
   depend on the chunk size
 - the selection starts with the predictor that determines the observations, the weights sum to 1, the CRPS decreases
   from step to step, the reference is AnEn with equal weights
-- anen_ensemble with weights 1 and k = 100 is the AnEn of anen_metrics.py
+- anen_ensemble with weights 1 and k = ANEN_K is the AnEn of anen_metrics.py (its default); the equal-weights
+  reference of the selection uses k = ANEN_K
+- the global k of anen_metrics.py: the first k members of the validation ensemble are the AnEn with k analogs;
+  the k with the lowest mean CRPS over the stations
+- evaluation.select_global_k: writes the validation CRPS of all stations with the global k and reuses complete rows
 
 Run from the repository root:
     .venv/bin/python -m unittest tests.test_dwd_ifs_anen_fs -v
@@ -25,7 +29,7 @@ import pandas as pd
 import tensorflow as tf
 from experiments.dwd_ifs import AnEn_Train as fs
 from experiments.dwd_ifs.data import StationData
-from experiments.dwd_ifs.evaluation import K, anen_ensemble
+from experiments.dwd_ifs.evaluation import ANEN_K, GLOBAL_K_GRID, K_GRID, anen_ensemble, global_k, k_scores
 from tests.test_dwd_ifs_data import MISSING_ARCHIVE, TEST_START, VALIDATION_START, write_dataset
 
 
@@ -69,7 +73,7 @@ class TestValidationSelection(unittest.TestCase):
     def test_crps_as_a2e_anen(self):
         for weights in (np.ones(3), np.array([0.7, 0.1, 0.2]), np.array([0.0, 0.0, 1.0])):
             crps = self.crps(weights)
-            for k in (10, K, fs.KMAX):
+            for k in (10, 100, fs.KMAX):
                 reference = fs.validation_scores(self.inputs, self.split, self.windows["queries"], weights, k)
                 np.testing.assert_allclose(crps[k], reference["CRPS"], rtol=1e-6)  # float32 of a2e.metrics
 
@@ -83,12 +87,60 @@ class TestValidationSelection(unittest.TestCase):
             self.assertAlmostEqual(a["reference"][k], self.crps(np.ones(3))[k], places=6)
 
     def test_anen_ensemble_weights(self):
-        default = anen_ensemble(self.data, "00282")
-        ones = anen_ensemble(self.data, "00282", weights=np.ones(3), k=K)
+        default = anen_ensemble(self.data, "00298")
+        ones = anen_ensemble(self.data, "00298", weights=np.ones(3), k=ANEN_K)
         np.testing.assert_array_equal(default.values.numpy(), ones.values.numpy())
-        weighted = anen_ensemble(self.data, "00282", weights=[1.0, 0.0, 0.0], k=20)
+        weighted = anen_ensemble(self.data, "00298", weights=[1.0, 0.0, 0.0], k=20)
         self.assertEqual(weighted.values.shape, (len(default.queries), 20))
         self.assertFalse(np.array_equal(weighted.values.numpy(), default.values.numpy()[:, :20]))
+
+    def test_global_k(self):
+        from experiments.dwd_ifs import anen_metrics
+        d = self.data
+        ks = [10, 20, fs.KMAX]
+        crps = anen_metrics.validation_crps(d, "00298", ks)
+        for k in ks:  # first k members of the KMAX ensemble = AnEn with k analogs
+            ensemble = anen_ensemble(d, "00298", k=k, period="validation")
+            self.assertAlmostEqual(crps[k], k_scores(ensemble, [k])[k], places=6)
+        validation_index = d.time_index.get_loc(d.validation_start)
+        test_index = d.time_index.get_loc(d.test_start)
+        self.assertGreaterEqual(ensemble.target_index.min(), validation_index)
+        self.assertLess(ensemble.target_index.max(), test_index)
+        # one k for all stations: lowest mean CRPS, not the k of a single station
+        k, mean = global_k({"a": {10: 0.5, 20: 0.4}, "b": {10: 0.3, 20: 0.45}})
+        self.assertEqual(k, 10)
+        self.assertAlmostEqual(mean[20], 0.425)
+        self.assertEqual(global_k({"a": {10: 0.4, 20: 0.4}})[0], 10)
+        self.assertIn(ANEN_K, K_GRID)
+        self.assertEqual(GLOBAL_K_GRID[:len(K_GRID)], K_GRID)
+        self.assertEqual(fs.EQUAL_WEIGHTS_KEY, f"validation_scores_equal_weights_k{ANEN_K}")
+
+
+class TestSelectGlobalK(unittest.TestCase):
+
+    def test_selection_and_reuse(self):
+        from experiments.dwd_ifs import evaluation
+        curves = {"00001": {k: abs(k - 500) / 1e4 + 0.5 for k in GLOBAL_K_GRID},
+                  "00002": {k: abs(k - 1000) / 1e4 + 0.4 for k in GLOBAL_K_GRID}}
+        calls = []
+
+        def validation_crps(station):
+            calls.append(station)
+            return curves[station]
+
+        original = evaluation.K_SELECTION_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            evaluation.K_SELECTION_DIR = Path(tmp)
+            try:
+                k = evaluation.select_global_k(validation_crps, ["00001", "00002"], "Test_kglobal")
+                self.assertIn(k, (500, 750, 1000))                   # lowest mean of the two curves
+                table = pd.read_csv(Path(tmp) / "Test_kglobal.csv", index_col=0, dtype={"station_id": str})
+                self.assertEqual(sorted(table.index.astype(str).str.zfill(5)), ["00001", "00002"])
+                self.assertTrue((table["k"] == k).all())
+                self.assertEqual(evaluation.select_global_k(validation_crps, ["00001", "00002"], "Test_kglobal"), k)
+                self.assertEqual(calls, ["00001", "00002"])        # second call: both rows reused
+            finally:
+                evaluation.K_SELECTION_DIR = original
 
 
 class TestForwardSelection(unittest.TestCase):
@@ -110,7 +162,7 @@ class TestForwardSelection(unittest.TestCase):
         self.assertEqual(result["weights"].argmax(), 2)
         crps = [s["CRPS"] for s in steps]
         self.assertTrue(all(b <= a - fs.MIN_DELTA for a, b in zip(crps, crps[1:])))
-        self.assertLess(result["crps"], result["reference"][K])
+        self.assertLess(result["crps"], min(result["reference"].values()))   # equal weights at every k
         self.assertEqual(sorted(result["reference"]), fs.KS)
         # Candidates: every predictor alone and the reference in step 1, remaining predictors x shares later
         candidates = result["candidates"]

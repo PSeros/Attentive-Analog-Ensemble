@@ -3,13 +3,14 @@ A2E with cosine similarity on the DWD/IFS dataset, one model per station; inputs
 no observations.
 
 Configuration and training settings: experiments/dwd_ifs/settings.py (MODEL, TRAINING["A2E"]). Periods: archive
-2017-2018, training targets up to 2023, early stopping and checkpoint on 2024 (experiments/dwd_ifs/data.py).
+2017-2018, training targets up to 2022, early stopping and checkpoint on 2023 (experiments/dwd_ifs/data.py).
 Api.train saves the weights of the best epoch and writes the history JSON.
 
 Run from the repository root:
     .venv/bin/python -m experiments.dwd_ifs.A2E_Train                       # all stations of the dataset
-    .venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 00298           # these stations
-    .venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 --batch-size 256 --learning-rate 2e-4 --tag b256
+    .venv/bin/python -m experiments.dwd_ifs.A2E_Train 00298 00342           # these stations
+    .venv/bin/python -m experiments.dwd_ifs.A2E_Train 00298 --batch-size 256 --learning-rate 2e-4 --tag b256
+    uv run -m experiments.dwd_ifs.A2E_Train --tag T3                        # window of AnEn (settings.MODEL_TAGS)
     .venv/bin/python -m experiments.dwd_ifs.A2E_Train --help                # all training options
 
 Output: dwd_ifs/Trained_Models/A2E/[<tag>/]<station>/A2E_cosine_similarity_<station>.keras
@@ -37,7 +38,7 @@ print(f"{len(stations)} stations, variables: {', '.join(data.variables)}")
 print(f"Training settings{f' ({tag})' if tag else ''}: {training}")
 
 for n, station in enumerate(stations, 1):
-    config = settings.model_config(MODEL_TYPE, data, training)
+    config = settings.model_config(MODEL_TYPE, data, training, tag=tag)
     model_name = f"{config.model_type}_{config.similarity_metric}_{station}"
     paths = model_paths(config.model_type, model_name, station, tag)
     if paths["history"].exists():

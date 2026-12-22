@@ -8,6 +8,7 @@ mean seconds per epoch, minutes until the best epoch and in total (TrainingTimer
 Run from the repository root:
     .venv/bin/python -m experiments.dwd_ifs.training_report A2E
     .venv/bin/python -m experiments.dwd_ifs.training_report CA2E
+    uv run -m experiments.dwd_ifs.training_report SA2E
 
 Output: the table in the terminal and dwd_ifs/speed/training_report_<model type>.csv.
 """
@@ -24,7 +25,7 @@ def run_row(path, model_dir):
     record = json.loads(path.read_text())
     config, training, history = record["config"], record.get("training", {}), record["history"]
     parts = path.parent.relative_to(model_dir).parts
-    station = parts[-1] if config["model_type"] == "A2E" and parts else None
+    station = parts[-1] if config["model_type"] in ("A2E", "SA2E") and parts else None
     tag = parts[0] if len(parts) > (1 if station else 0) else None
     epoch_time = np.array([t for t in history.get("epoch_time", []) if t is not None], dtype=float)
     best = record.get("best_epoch")
@@ -48,7 +49,7 @@ def run_row(path, model_dir):
 
 def main():
     parser = argparse.ArgumentParser(description="Summary of the training runs from their history JSONs.")
-    parser.add_argument("model_type", choices=["A2E", "CA2E"])
+    parser.add_argument("model_type", choices=["A2E", "CA2E", "SA2E"])
     args = parser.parse_args()
     model_dir = TRAINED_MODELS_DIR / args.model_type
     rows = [run_row(path, model_dir) for path in sorted(model_dir.rglob("*_history.json"))]
@@ -60,7 +61,7 @@ def main():
     table.to_csv(path, index=False)
     with pd.option_context("display.width", 200, "display.max_columns", None, "display.max_rows", None):
         print(table.drop(columns=["device"]).to_string(index=False, float_format="%.4g"))
-        if args.model_type == "A2E":
+        if args.model_type in ("A2E", "SA2E"):
             summary = table.groupby("tag").agg(stations=("station", "count"), best_val_loss=("best_val_loss", "mean"),
                                                s_per_epoch=("s_per_epoch", "mean"), min_total=("min_total", "sum"))
             print("\nPer tag (mean val_loss and s/epoch, summed minutes):")

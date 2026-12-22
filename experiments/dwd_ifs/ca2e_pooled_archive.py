@@ -1,19 +1,19 @@
 """
 CA2E with a pooled archive: the archive windows of all stations of the model, each embedded with its own location
 index and carrying its own observed value, serve as keys and values for the queries of one station (test period
-2025).
+2024).
 
-Queries, archive period and scores as in ca2e_metrics.py (experiments/dwd_ifs/evaluation.py): the static archive of
-every station ends at the issue time of the first test query. Retrieval as in the cross-attention of the model:
-logits = cosine similarity / τ, softmax over the k largest logits. The own archive alone is scored with the same code
-for comparison.
+Queries, archive period and scores as in ca2e_metrics.py (experiments/dwd_ifs/evaluation.py): rolling archive, each
+query uses the windows of every station whose value is known at its issue time. Retrieval as in the cross-attention of
+the model: logits = cosine similarity / τ, softmax over the k largest logits. The own archive alone is scored with the
+same code for comparison.
 
 Diagnostics of each ensemble: effective sample size 1 / sum w², weight of the own station, number of stations among
 the k members, and the stations with the largest mean weight.
 
 Run from the repository root:
-    uv run -m experiments.dwd_ifs.ca2e_pooled_archive --tag T6_n5_d64 00282
-    uv run -m experiments.dwd_ifs.ca2e_pooled_archive --tag T6_n5_d64 00282 00704 --ks 100 500 1000
+    uv run -m experiments.dwd_ifs.ca2e_pooled_archive --tag T6_n5_d64 00298
+    uv run -m experiments.dwd_ifs.ca2e_pooled_archive --tag T6_n5_d64 00298 00704 --ks 100 500 1000
 
 Results: printed, and dwd_ifs/evaluation/CA2E_pooled_archive.csv (rows: station, archive, k; the rows of other
 stations are kept)
@@ -25,7 +25,8 @@ import time
 import numpy as np
 import pandas as pd
 import tensorflow as tf
-from ..evaluation.common import Ensemble, METRICS, scores, summary
+import a2e
+from .scores import Ensemble, METRICS, scores, summary
 from .data import StationData, model_paths, EVALUATION_DIR
 from .evaluation import CSV, SIMILARITY, load_api, model_label
 
@@ -40,31 +41,43 @@ def normalize(z):
 
 def station_archive(data, api, station):
     """
-    Normalized archive keys and values of a station (embedded with its location index), its split and the normalized
-    embeddings of its common test queries.
+    Normalized rolling archive keys and values of a station (embedded with its location index), the running count of its
+    usable windows, its split and the normalized embeddings of its common test queries.
     """
     config = api.config
-    features, _, split = data.test_split(config, station)
+    features, targets, split = data.test_split(config, station)
     embeddings = normalize(api.embed(features, verbose=False, location=data.location_index(config, station)).numpy())
-    keys = embeddings[split.archive][split.archive_valid]
-    values = split.y_h.numpy()[split.archive_valid]
+    rolling = a2e.io.rolling_archive(features, targets, config, split)
+    keys = embeddings[rolling.archive][rolling.archive_valid]
+    values = rolling.y_h.numpy()[rolling.archive_valid]
     queries = data.test_queries(split, station)
-    return {"keys": tf.constant(keys), "values": tf.constant(values), "split": split, "queries": queries,
-            "query_embeddings": embeddings[split.query][queries]}
+    return {"keys": tf.constant(keys), "values": tf.constant(values), "counts": np.cumsum(rolling.archive_valid),
+            "first_archive_row": rolling.first_archive_row, "last_archive_row": rolling.last_archive_row[queries],
+            "split": split, "queries": queries, "query_embeddings": embeddings[split.query][queries]}
 
 
-def retrieve(api, queries, archives, k: int):
+def usable(archive, last_archive_row) -> np.ndarray:
+    """Number of usable windows of `archive` for queries whose newest archive window ends in `last_archive_row`."""
+    return archive["counts"][np.asarray(last_archive_row) - archive["first_archive_row"]]
+
+
+def retrieve(api, queries, last_archive_row, archives, k: int):
     """
-    The k largest logits (cosine similarity / τ) of every query over the archives, with their values and the archive
-    (position in `archives`) of each member, sorted by the logit, shape (n_queries, k) each.
+    The k largest logits (cosine similarity / τ) of every query over the usable windows of the archives (rolling
+    archive: newest window of each query ends in `last_archive_row`), with their values and the archive (position in
+    `archives`) of each member, sorted by the logit, shape (n_queries, k) each.
     """
     attention = api.model.cross_attention
     logits, values, source = [], [], []
     for start in range(0, len(queries), QUERY_CHUNK):
         q = tf.constant(queries[start:start + QUERY_CHUNK])
+        rows = last_archive_row[start:start + QUERY_CHUNK]
         parts_logits, parts_values, parts_source = [], [], []
         for i, archive in enumerate(archives):
             scores_ = attention.scale(tf.matmul(q, archive["keys"], transpose_b=True))
+            n_usable = tf.constant(usable(archive, rows)[:, None], tf.int32)
+            positions = tf.range(tf.shape(scores_)[1])[None, :]
+            scores_ = tf.where(positions < n_usable, scores_, tf.constant(-np.inf, scores_.dtype))
             top = tf.math.top_k(scores_, k=min(k, int(archive["keys"].shape[0])))
             parts_logits.append(top.values)
             parts_values.append(tf.gather(archive["values"], top.indices))
@@ -131,10 +144,10 @@ def main():
     for station in stations:
         archive = station_archive(data, api, station)
         if station not in args.stations:   # queries only needed for the evaluated stations
-            archive = {"keys": archive["keys"], "values": archive["values"]}
+            archive = {key: archive[key] for key in ("keys", "values", "counts", "first_archive_row")}
         archives.append(archive)
     n_keys = sum(int(a["keys"].shape[0]) for a in archives)
-    print(f"Pooled archive: {n_keys} windows of {len(stations)} stations ({time.perf_counter() - start:.0f} s), "
+    print(f"Pooled archive: up to {n_keys} windows of {len(stations)} stations ({time.perf_counter() - start:.0f} s), "
           f"τ = {float(1 / api.model.cross_attention.g):.4f}")
 
     reference = None
@@ -148,8 +161,8 @@ def main():
         target = archives[own]
         for archive_name, selection in [("own", [own]), ("pooled", list(range(len(stations))))]:
             start = time.perf_counter()
-            logits, values, source = retrieve(api, target["query_embeddings"], [archives[i] for i in selection],
-                                              max(ks))
+            logits, values, source = retrieve(api, target["query_embeddings"], target["last_archive_row"],
+                                              [archives[i] for i in selection], max(ks))
             source = np.asarray(selection)[source]
             result = evaluate(station, target, logits, values, source, own, ks, archive_name, stations)
             rows += result

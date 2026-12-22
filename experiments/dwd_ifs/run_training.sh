@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Training and evaluation of A2E and CA2E on the DWD/IFS dataset with the settings of experiments/dwd_ifs/settings.py.
+# Training and evaluation of A2E, CA2E and SA2E on the DWD/IFS dataset with the settings of
+# experiments/dwd_ifs/settings.py.
 #
-# Steps: reference forecasts (IFS, persistence, PeEn) and AnEn, A2E training (all stations) and evaluation, CA2E
-# training and evaluation. All scores go to experiments/dwd_ifs/evaluation/metrics_evaluation.csv on the same machine.
+# Steps: reference forecasts (IFS, persistence, PeEn), AnEn, forward selection and evaluation of AnEn_FS, A2E training
+# (all stations) and evaluation, CA2E training and evaluation, SA2E training (all stations, neighbours and kernel of
+# settings.SPATIAL) and evaluation. Deep Analog: run_deepanalog.sh. All scores go to
+# experiments/dwd_ifs/evaluation/metrics_evaluation.csv on the same machine.
 #
 # Usage, in a terminal on the server (from any directory; runs in the repository root):
 #   bash experiments/dwd_ifs/run_training.sh             # all steps
@@ -22,10 +25,14 @@ export PYTHONUNBUFFERED=1
 STEPS=(
   "experiments.dwd_ifs.baselines_metrics"
   "experiments.dwd_ifs.anen_metrics"
+  "experiments.dwd_ifs.AnEn_Train"
+  "experiments.dwd_ifs.anen_fs_metrics"
   "experiments.dwd_ifs.A2E_Train"
   "experiments.dwd_ifs.a2e_metrics"
   "experiments.dwd_ifs.CA2E_Train"
   "experiments.dwd_ifs.ca2e_metrics"
+  "experiments.dwd_ifs.SA2E_Train"
+  "experiments.dwd_ifs.sa2e_metrics"
 )
 
 if [[ "${1:-}" == "--list" ]]; then

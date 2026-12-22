@@ -8,8 +8,8 @@ Search spaces, one vector per window:
              Euclidean distances of these scaled windows; the PCA uses the Euclidean distance over all dimensions.
     CA2E:    the embedding of the window (d_model dimensions, location index of the station), L2-normalized as in the
              cosine similarity of the cross-attention.
-Both methods use the same windows: the archive windows of the test evaluation (target times 2017 to 2024) that are
-usable for CA2E (receptive field 6, value observed) and the common test queries of 2025 (StationData.test_queries).
+Both methods use the same windows: the windows before the test period (target times 2017 to 2023) that are usable
+for CA2E (receptive field 6, value observed) and the common test queries of 2024 (StationData.test_queries).
 
 Per station and method:
     PCA fitted on the archive windows: explained variance, participation ratio (sum λ)² / sum λ² as effective
@@ -22,9 +22,9 @@ CA2E over all stations of the run: PCA of the normalized embeddings of N_JOINT r
 one space, share of the variance between the station means (total and per component).
 
 Run from the repository root:
-    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64                          # all stations, figures 00282
-    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64 --plot 00282 00704       # figures for these stations
-    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64 00282 00298 00342        # these stations only
+    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64                          # all stations, figures 00298
+    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64 --plot 00298 00704       # figures for these stations
+    uv run -m experiments.dwd_ifs.embedding_pca --tag T6_n5_d64 00298 00342 00427        # these stations only
 
 Results in dwd_ifs/evaluation/Embeddings/:
     embedding_pca_summary.csv                    per station and method (rows of other stations are kept)
@@ -189,7 +189,7 @@ def plot_projection(station, name, windows, results, data):
             if row == 1:
                 fig.colorbar(mappable, ax=axes[:, col], label=label, shrink=0.6).solids.set_alpha(1)
     fig.suptitle(f"Station {station} {name}: PCA of the search spaces, {int(archive.sum())} archive windows "
-                 f"(2017-2024)")
+                 f"(2017-2023)")
     path = OUTPUT_DIR / f"embedding_pca_{station}.png"
     fig.savefig(path, dpi=200)
     plt.close(fig)
@@ -256,7 +256,7 @@ def plot_components(station, name, windows, results):
     ax_variance.set(xlabel="Number of components", ylabel="Cumulative explained variance", ylim=(0, 1.02),
                     title="Explained variance (archive windows)")
     ax_r2.set(xlabel="Number of components", ylabel="R²",
-              title="Linear regression of the observed wind speed on the first components (test 2025)")
+              title="Linear regression of the observed wind speed on the first components (test 2024)")
     for ax in (ax_variance, ax_r2):
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.grid(alpha=0.3)

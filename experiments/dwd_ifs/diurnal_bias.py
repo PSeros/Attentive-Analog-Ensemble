@@ -1,5 +1,5 @@
 """
-Mean bias of all methods by hour of the day in the test period 2025 of the DWD/IFS dataset.
+Mean bias of all methods by hour of the day in the test period 2024 of the DWD/IFS dataset.
 
 Bias = ensemble mean − observation (one-member forecasts: forecast − observation), read from the per-sample results of
 the evaluation (evaluation.py): the common test queries of all stations, pooled over stations and days. Hour of the
@@ -18,7 +18,7 @@ Results in dwd_ifs/evaluation/Figures/:
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from ..project_paths import PROJECT_ROOT
+from .paths import PROJECT_ROOT
 
 EVALUATION_DIR = PROJECT_ROOT / "dwd_ifs" / "evaluation"
 OUTPUT_DIR = EVALUATION_DIR / "Figures"
@@ -30,8 +30,8 @@ METHODS = {
     "IFS": dict(folder="IFS", label="IFS", color="#666666", alpha=0.7, linestyle="-"),
     "AnEn": dict(folder="AnEn", label="AnEn", color="#f2a600", alpha=0.6, linestyle="--"),
     "AnEn_FS": dict(folder="AnEn_FS", label=r"AnEn$_\mathrm{FS}$", color="#00b894", alpha=0.6, linestyle="--"),
-    "A2E": dict(folder="A2E_T6_n5_d64_k500", label="A2E", color="#f47230", alpha=1.0, linestyle="-"),
-    "CA2E": dict(folder="CA2E_T6_n5_d64_k500", label="CA2E", color="#257de0", alpha=1.0, linestyle="-"),
+    "A2E": dict(folder="A2E_kall", label="A2E", color="#f47230", alpha=1.0, linestyle="-"),
+    "CA2E": dict(folder="CA2E_kall", label="CA2E", color="#257de0", alpha=1.0, linestyle="-"),
 }
 LEGEND_ORDER = ["IFS", "Persistence", "PeEn", "AnEn", "AnEn_FS", "A2E", "CA2E"]
 
@@ -99,7 +99,7 @@ def main():
     table.to_csv(OUTPUT_DIR / "diurnal_bias.csv", index=False, float_format="%.4f")
     plot(table, OUTPUT_DIR / "diurnal_bias")
     wide = table.pivot(index="hour", columns="method", values="bias")[LEGEND_ORDER]
-    print("Mean bias (m/s) by hour (UTC), test 2025:")
+    print("Mean bias (m/s) by hour (UTC), test 2024:")
     print(wide.round(3).to_string())
     print("\nRange of the hourly mean bias (max − min):")
     print((wide.max() - wide.min()).round(3).to_string())

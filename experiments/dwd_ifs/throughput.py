@@ -1,5 +1,6 @@
 """
-Training throughput of A2E or CA2E on the DWD/IFS dataset for several training settings (smoke test on the server).
+Training throughput of A2E, CA2E or SA2E on the DWD/IFS dataset for several training settings (smoke test on the
+server).
 
 For every combination of the given settings, the model and the data pipeline are built as in the training scripts
 (settings.py, StationData.training_inputs); then
@@ -14,10 +15,12 @@ Run from the repository root:
     .venv/bin/python -m experiments.dwd_ifs.throughput A2E --batch-size 64 128 256 512 1024
     .venv/bin/python -m experiments.dwd_ifs.throughput A2E --jit-compile auto off --steps-per-execution 1 8
     .venv/bin/python -m experiments.dwd_ifs.throughput CA2E --batch-size 256 1024 --sites-per-step 1 4
-    .venv/bin/python -m experiments.dwd_ifs.throughput CA2E --stations 00282 00298 03987 --batch-size 256
+    .venv/bin/python -m experiments.dwd_ifs.throughput CA2E --stations 00298 00342 03987 --batch-size 256
+    uv run -m experiments.dwd_ifs.throughput SA2E --stations 04036 --neighbours 0 2 5 8 --batch-size 256
 
-A2E uses the first station of --stations (default: the first station of the dataset); CA2E all stations of
---stations (default: all stations of the dataset).
+A2E and SA2E use the first station of --stations (default: the first station of the dataset); CA2E all stations of
+--stations (default: all stations of the dataset). SA2E: --neighbours and --locations-kernel-size (default
+settings.SPATIAL) are further settings of the grid.
 Output: the table in the terminal and dwd_ifs/speed/throughput_<model type>.csv (rows are appended).
 """
 import os
@@ -38,8 +41,8 @@ GRID = ("batch_size", "sites_per_step", "key_stride", "jit_compile", "steps_per_
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Training throughput for several training settings.")
-    parser.add_argument("model_type", choices=["A2E", "CA2E"])
-    parser.add_argument("--stations", nargs="*", default=None, help="station IDs (A2E: the first one)")
+    parser.add_argument("model_type", choices=["A2E", "CA2E", "SA2E"])
+    parser.add_argument("--stations", nargs="*", default=None, help="station IDs (A2E, SA2E: the first one)")
     parser.add_argument("--steps", type=int, default=30, help="timed training and validation steps")
     parser.add_argument("--warmup", type=int, default=3, help="training steps before the timing")
     parser.add_argument("--batch-size", type=int, nargs="+", default=None)
@@ -47,6 +50,8 @@ def parse_args():
     parser.add_argument("--key-stride", type=int, nargs="+", default=None)
     parser.add_argument("--jit-compile", choices=["auto", "on", "off"], nargs="+", default=None)
     parser.add_argument("--steps-per-execution", type=int, nargs="+", default=None)
+    parser.add_argument("--neighbours", type=int, nargs="+", default=None, help="SA2E")
+    parser.add_argument("--locations-kernel-size", type=int, nargs="+", default=None, help="SA2E")
     return parser.parse_args()
 
 
@@ -61,10 +66,10 @@ def gpu_memory_peak_gb():
     return tf.config.experimental.get_memory_info("GPU:0")["peak"] / 1e9
 
 
-def measure(model_type, data, stations, training, steps, warmup):
+def measure(model_type, data, stations, training, steps, warmup, spatial=None):
     tf.keras.utils.set_random_seed(settings.SEED)
-    config = settings.model_config(model_type, data, training, stations)
-    station = stations[0] if model_type == "A2E" else stations
+    station = stations if model_type == "CA2E" else stations[0]
+    config = settings.model_config(model_type, data, training, station, spatial)
     features, targets, validation_fraction = data.training_inputs(config, station)
     factory = a2e.factory.factory.Factory(config)
     pipeline = factory.build_pipeline(features, targets, validation_fraction, training.batch_size)
@@ -105,26 +110,30 @@ def main():
     data = StationData()
     stations = data.stations_from_argv(args.stations or [])
     defaults = settings.TRAINING[args.model_type]
-    values = {name: getattr(args, name) or [getattr(defaults, name)] for name in GRID}
+    grid = GRID + (tuple(settings.SPATIAL) if args.model_type == "SA2E" else ())
+    values = {name: getattr(args, name) or [getattr(defaults, name) if name in GRID else settings.SPATIAL[name]]
+              for name in grid}
     device = a2e.io.Api._device_name()
-    print(f"{args.model_type} on {device}, stations: {stations[0] if args.model_type == 'A2E' else len(stations)}")
+    single = args.model_type != "CA2E"
+    print(f"{args.model_type} on {device}, stations: {stations[0] if single else len(stations)}")
 
     rows = []
-    for combination in itertools.product(*(values[name] for name in GRID)):
-        training = replace(defaults, **dict(zip(GRID, combination)))
+    for combination in itertools.product(*(values[name] for name in grid)):
+        chosen = dict(zip(grid, combination))
+        training = replace(defaults, **{name: chosen[name] for name in GRID})
+        spatial = {name: chosen[name] for name in settings.SPATIAL if name in chosen} or None
         row = {"model_type": args.model_type, "device": device,
-               "stations": stations[0] if args.model_type == "A2E" else len(stations),
-               **dict(zip(GRID, combination))}
+               "stations": stations[0] if single else len(stations), **chosen}
         if args.model_type == "CA2E" and training.batch_size % training.sites_per_step:
             continue
         try:
-            row.update(measure(args.model_type, data, stations, training, args.steps, args.warmup))
+            row.update(measure(args.model_type, data, stations, training, args.steps, args.warmup, spatial))
             row["status"] = "ok"
         except tf.errors.ResourceExhaustedError:
             row["status"] = "OOM"
         rows.append(row)
         tf.keras.backend.clear_session()
-        shown = {k: row.get(k) for k in GRID + ("train_s_per_step", "epoch_s_estimated", "peak_gpu_memory_gb",
+        shown = {k: row.get(k) for k in grid + ("train_s_per_step", "epoch_s_estimated", "peak_gpu_memory_gb",
                                                 "status")}
         print(", ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in shown.items()))
 

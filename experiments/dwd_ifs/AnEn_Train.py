@@ -1,5 +1,5 @@
 """
-AnEn with predictor weights and number of analogs k selected by forward selection on the validation period (2024) of
+AnEn with predictor weights and number of analogs k selected by forward selection on the validation period (2023) of
 the DWD/IFS dataset, one selection per station.
 
 AnEn as in anen_metrics.py (experiments/dwd_ifs/evaluation.py): dissimilarity of Delle Monache et al. (2013) over the
@@ -16,18 +16,21 @@ Forward selection: the predictors are added one at a time.
    they lower the CRPS of the previous step by at least MIN_DELTA (the min_delta of the A2E early stopping); otherwise
    the selection ends. It also ends when all predictors are selected.
 With two predictors, steps 1 and 2 give the brute-force grid of the weight share in steps of 0.1.
-The AnEn with equal weights over all predictors (anen_metrics.py) is scored with the same queries for comparison.
+The AnEn with equal weights over all predictors and k = ANEN_K (anen_metrics.py) is scored with the same queries for
+comparison.
 
-Periods: queries = the target times of the validation period (2024-01-01 00 UTC ... 2024-12-31 22 UTC), archive = all
-earlier windows whose value is known at the issue time of the first query (targets up to 2023-12-31 22 UTC), as
+Periods: queries = the target times of the validation period (2023-01-01 00 UTC ... 2023-12-31 22 UTC), archive = all
+earlier windows whose value is known at the issue time of the first query (targets up to 2022-12-31 22 UTC), as
 a2e.io.evaluation_split and a2e.io.anen_inputs on the data before the test period. Queries and archive windows with a
-missing value are left out. The test period 2025 is used only by the evaluation (anen_fs_metrics.py).
+missing value are left out. The test period 2024 is used only by the evaluation (anen_fs_metrics.py).
 
 Run from the repository root (dissimilarities on the GPU if TensorFlow finds one; on a laptop CPU about 30 to 40 min
 per station, i.e. 0.2 ms per candidate and query with about 900 candidates and 8800 queries):
     .venv/bin/python -m experiments.dwd_ifs.AnEn_Train                    # all stations of the dataset
-    .venv/bin/python -m experiments.dwd_ifs.AnEn_Train 00282 00298        # these stations
+    .venv/bin/python -m experiments.dwd_ifs.AnEn_Train 00298 00342        # these stations
     .venv/bin/python -m experiments.dwd_ifs.AnEn_Train --chunk-size 128   # less GPU memory (default 256 queries)
+    .venv/bin/python -m experiments.dwd_ifs.AnEn_Train --reference-only   # only the equal-weights reference with
+                                                                          # k = ANEN_K in the existing JSON files
 
 Output per station (dwd_ifs/Trained_Models/AnEn/<station>/; a station with a JSON file is skipped):
     AnEn_FS_<station>.json              weights, k, selection steps, validation scores of a2e.model.AnEn
@@ -44,16 +47,23 @@ import numpy as np
 import pandas as pd
 import tensorflow as tf
 import a2e
-from ..evaluation.common import scores, summary
+from .scores import scores, summary
 from .data import StationData, TRAINED_MODELS_DIR
-from .evaluation import ANEN_CHUNK_SIZE, ANEN_WINDOW, K, METRICS, member_ensemble
+from .evaluation import ANEN_CHUNK_SIZE, ANEN_K, ANEN_WINDOW, K_GRID, METRICS, member_ensemble
 
-KS = [10, 20, 30, 50, 75, 100, 150, 200, 300, 400]
+KS = K_GRID               # k candidates (evaluation.py)
 KMAX = max(KS)
 SHARES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 MIN_DELTA = 1e-4
 CHUNK_SIZE = 256           # queries per dissimilarity computation (memory ~ chunk * archive * variables * 4 bytes)
 MODEL_DIR = TRAINED_MODELS_DIR / "AnEn"
+EQUAL_WEIGHTS_KEY = f"validation_scores_equal_weights_k{ANEN_K}"   # reference: AnEn with weights 1, k = ANEN_K
+
+
+def equal_weights_scores(result: dict) -> tuple[int, dict]:
+    """k and validation scores of the equal-weights reference in an AnEn_FS JSON (ANEN_K at its run)."""
+    key = next(key for key in result if key.startswith("validation_scores_equal_weights_k"))
+    return int(key.rsplit("_k", 1)[1]), result[key]
 REFERENCE = "equal weights"
 
 
@@ -204,20 +214,47 @@ def validation_scores(inputs, split, queries, weights, k) -> dict:
     return summary(scores(ensemble, pit_seed=0))
 
 
+def update_reference(data, station: str) -> bool:
+    """
+    Replaces the equal-weights reference of the AnEn_FS JSON of `station` by the one with k = ANEN_K (same queries and
+    archive as the selection); the selection itself is kept. False if the JSON already holds it.
+    """
+    path = paths(station)["json"]
+    result = json.loads(path.read_text())
+    if EQUAL_WEIGHTS_KEY in result:
+        return False
+    inputs, split = validation_split(data, station)
+    windows = selection_inputs(inputs, split)
+    reference = validation_scores(inputs, split, windows["queries"], np.ones(data.n_variables), ANEN_K)
+    curve = result.get("reference_crps", {}).get(str(ANEN_K))
+    if curve is not None and abs(reference["CRPS"] - curve) > 1e-4:
+        print(f"  Warning: CRPS of a2e.model.AnEn {reference['CRPS']:.5f} differs from the reference of the selection "
+              f"{curve:.5f}")
+    out = {}
+    for key, value in result.items():
+        if key.startswith("validation_scores_equal_weights_k"):
+            key, value = EQUAL_WEIGHTS_KEY, {m: float(reference[m]) for m in METRICS}
+        out[key] = value
+    path.write_text(json.dumps(out, indent=2) + "\n")
+    return True
+
+
 def write_summary():
     """Weights, k and validation CRPS of all stations with a selection: AnEn_FS_weights.csv."""
     rows = []
     for path in sorted(MODEL_DIR.glob("*/AnEn_FS_*.json")):
         result = json.loads(path.read_text())
+        k_equal, equal = equal_weights_scores(result)
         rows.append({"station_id": result["station"], "k": result["k"], "n_predictors": len(result["steps"]),
                      "CRPS_validation": result["validation_scores"]["CRPS"],
-                     "CRPS_validation_equal_weights_k100": result["reference_crps"][str(K)],
+                     "k_equal_weights": k_equal, "CRPS_validation_equal_weights": equal["CRPS"],
                      **{f"w_{v}": w for v, w in result["weights"].items()}})
     if rows:
         table = pd.DataFrame(rows).set_index("station_id")
         table.to_csv(MODEL_DIR / "AnEn_FS_weights.csv")
         print(f"\n{len(table)} stations: mean validation CRPS {table['CRPS_validation'].mean():.4f} "
-              f"(equal weights, k = {K}: {table['CRPS_validation_equal_weights_k100'].mean():.4f}), "
+              f"(equal weights, k = {'/'.join(map(str, sorted(table['k_equal_weights'].unique())))}: "
+              f"{table['CRPS_validation_equal_weights'].mean():.4f}), "
               f"k {table['k'].min()} ... {table['k'].max()}, {table['n_predictors'].mean():.1f} predictors on average"
               f" -> {MODEL_DIR / 'AnEn_FS_weights.csv'}")
 
@@ -227,6 +264,8 @@ def main():
     parser.add_argument("stations", nargs="*", help="station IDs, default all stations of the dataset")
     parser.add_argument("--chunk-size", type=int, default=CHUNK_SIZE, help=f"queries per chunk, default {CHUNK_SIZE}")
     parser.add_argument("--min-delta", type=float, default=MIN_DELTA, help=f"default {MIN_DELTA}")
+    parser.add_argument("--reference-only", action="store_true",
+                        help=f"only replace the equal-weights reference of the existing selections by k = {ANEN_K}")
     args = parser.parse_args()
     for gpu in tf.config.list_physical_devices("GPU"):
         tf.config.experimental.set_memory_growth(gpu, True)   # GPU memory as needed (other trainings on the GPU)
@@ -236,6 +275,16 @@ def main():
     print(f"{len(stations)} stations, {data.n_variables} predictors: {', '.join(data.variables)}")
     print(f"Shares {SHARES}, k {KS}, min_delta {args.min_delta:g}, "
           f"devices: {', '.join(d.name for d in tf.config.list_logical_devices()) or 'CPU'}")
+    if args.reference_only:
+        for station in stations:
+            if not paths(station)["json"].exists():
+                print(f"Station {station}: no selection, skipped")
+            elif update_reference(data, station):
+                print(f"Station {station}: equal-weights reference with k = {ANEN_K} written")
+            else:
+                print(f"Station {station}: equal-weights reference with k = {ANEN_K} already present")
+        write_summary()
+        return
     for n, station in enumerate(stations, 1):
         p = paths(station)
         if p["json"].exists():
@@ -248,7 +297,7 @@ def main():
               f"{len(windows['targets'])} validation queries, {len(windows['values'])} archive windows")
         result = forward_selection(windows, data.variables, args.chunk_size, args.min_delta)
         validation = validation_scores(inputs, split, windows["queries"], result["weights"], result["k"])
-        reference = validation_scores(inputs, split, windows["queries"], np.ones(data.n_variables), K)
+        reference = validation_scores(inputs, split, windows["queries"], np.ones(data.n_variables), ANEN_K)
         if abs(validation["CRPS"] - result["crps"]) > 1e-4:
             print(f"  Warning: CRPS of a2e.model.AnEn {validation['CRPS']:.5f} differs from the selection "
                   f"{result['crps']:.5f}")
@@ -261,7 +310,7 @@ def main():
             "k": int(result["k"]),
             "steps": result["steps"],
             "validation_scores": {m: float(validation[m]) for m in METRICS},
-            "validation_scores_equal_weights_k100": {m: float(reference[m]) for m in METRICS},
+            EQUAL_WEIGHTS_KEY: {m: float(reference[m]) for m in METRICS},
             "reference_crps": {str(k): float(v) for k, v in result["reference"].items()},
             "validation_queries": int(len(windows["targets"])),
             "archive_windows": int(len(windows["values"])),
@@ -273,7 +322,7 @@ def main():
         }, indent=2) + "\n")
         print(f"Station {station}: {len(result['steps'])} predictors, k = {result['k']}, validation "
               + ", ".join(f"{m} {validation[m]:.4f}" for m in METRICS)
-              + f" (equal weights, k = {K}: CRPS {reference['CRPS']:.4f}), {time.perf_counter() - start:.0f} s")
+              + f" (equal weights, k = {ANEN_K}: CRPS {reference['CRPS']:.4f}), {time.perf_counter() - start:.0f} s")
     write_summary()
 
 

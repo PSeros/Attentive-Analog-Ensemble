@@ -1,14 +1,14 @@
 """
-Reference forecasts on the test period (2025) of the DWD/IFS dataset: raw IFS HRES forecast, persistence and
+Reference forecasts on the test period (2024) of the DWD/IFS dataset: raw IFS HRES forecast, persistence and
 persistence ensemble (PeEn). Definitions, queries and scores: experiments/dwd_ifs/evaluation.py.
 
-PeEn: k from K_GRID with the lowest CRPS on the validation period (2024): target times with an observed value, mean
+PeEn: k from K_GRID with the lowest CRPS on the validation period (2023): target times with an observed value, mean
 over all stations of the dataset of the station means. The selection does not depend on the stations given on the
 command line.
 
 Run from the repository root:
     .venv/bin/python -m experiments.dwd_ifs.baselines_metrics                  # all stations
-    .venv/bin/python -m experiments.dwd_ifs.baselines_metrics 00282 00298      # these stations
+    .venv/bin/python -m experiments.dwd_ifs.baselines_metrics 00298 00342      # these stations
 
 Results:
     dwd_ifs/evaluation/metrics_evaluation.csv (Models IFS, Persistence, PeEn)

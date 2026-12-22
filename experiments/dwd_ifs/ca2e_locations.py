@@ -3,7 +3,7 @@ Location embedding of CA2E in the embedding space (DWD/IFS dataset).
 
 CA2E conditions every gated convolution of the encoder on a learned location vector (Encoder.loc_embedding,
 max_locations x d_model). Its effect on the embeddings is measured with the same input windows for every location:
-N_WINDOWS random archive windows (target times 2017 to 2024) per station, pooled over all stations, each encoded with
+N_WINDOWS random archive windows (target times 2017 to 2023) per station, pooled over all stations, each encoded with
 every location index of the model and L2-normalized as in the cosine similarity.
 
     location share:   share of the variance of these embeddings that comes from the location index at a fixed input
@@ -13,7 +13,7 @@ every location index of the model and L2-normalized as in the cosine similarity.
     learned vectors:  PCA of the rows of the location embedding table
 
 Station attributes for the colouring: latitude, height, mean observed wind speed and the ratio of the mean observed to
-the mean IFS wind speed (wind_speed_10m), both over the hours 2017 to 2024 with both values.
+the mean IFS wind speed (wind_speed_10m), both over the hours 2017 to 2023 with both values.
 
 Run from the repository root:
     uv run -m experiments.dwd_ifs.ca2e_locations --tag T6_n5_d64

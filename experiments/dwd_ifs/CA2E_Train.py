@@ -8,8 +8,8 @@ config.location_ids (the stations of the training run), so the model stays valid
 
 Run from the repository root:
     uv run -m experiments.dwd_ifs.CA2E_Train                       # all stations of the dataset
-    uv run -m experiments.dwd_ifs.CA2E_Train --tag T6_n5_d64       # into Trained_Models/CA2E/T6_n5_d64/
-    uv run -m experiments.dwd_ifs.CA2E_Train 00282 00298 03987 --tag smoke --epochs 2
+    uv run -m experiments.dwd_ifs.CA2E_Train --tag test            # into Trained_Models/CA2E/test/
+    uv run -m experiments.dwd_ifs.CA2E_Train 00298 00342 03987 --tag smoke --epochs 2
     uv run -m experiments.dwd_ifs.CA2E_Train --help                # all training options
 
 Output: dwd_ifs/Trained_Models/CA2E/[<tag>/]CA2E_cosine_similarity.keras with _config.json, _history.json and the
@@ -32,7 +32,7 @@ for gpu in tf.config.list_physical_devices("GPU"):
 
 data = StationData()
 stations = data.stations_from_argv(argv_stations)
-config = settings.model_config(MODEL_TYPE, data, training, stations)
+config = settings.model_config(MODEL_TYPE, data, training, stations, tag=tag)
 model_name = f"{config.model_type}_{config.similarity_metric}"
 paths = model_paths(config.model_type, model_name, tag=tag)
 if paths["history"].exists():
