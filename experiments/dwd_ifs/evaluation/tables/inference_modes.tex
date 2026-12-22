@@ -1,0 +1,23 @@
+\begin{tabular}{llrrc}
+\toprule
+Model & Inference mode & $k$ & ESS & CRPS \\
+\midrule
+A2E ($T = 3$) & softmax, all windows & all & 3724 & 0.5059 \\
+ & softmax, top-$k$, $k = 500$ & 500 & 488 & 0.5051 \\
+ & softmax, top-$k$, $k$ per station & 750 & 716 & 0.5051 \\
+ & uniform, top-$k$, $k = 500$ & 500 & 500 & 0.5055 \\
+ & uniform, top-$k$, $k$ per station & 400 & 400 & 0.5055 \\
+\midrule
+A2E & softmax, all windows & all & 3813 & 0.5047 \\
+ & softmax, top-$k$, $k = 500$ & 500 & 490 & 0.5038 \\
+ & softmax, top-$k$, $k$ per station & 750 & 566 & 0.5038 \\
+ & uniform, top-$k$, $k = 500$ & 500 & 500 & 0.5042 \\
+ & uniform, top-$k$, $k$ per station & 400 & 400 & 0.5042 \\
+\midrule
+CA2E & softmax, all windows & all & 2785 & 0.4918 \\
+ & softmax, top-$k$, $k = 500$ & 500 & 485 & 0.4920 \\
+ & softmax, top-$k$, $k$ per station & 1500 & 1159 & 0.4918 \\
+ & uniform, top-$k$, $k = 500$ & 500 & 500 & 0.4923 \\
+ & uniform, top-$k$, $k$ per station & 400 & 400 & 0.4925 \\
+\bottomrule
+\end{tabular}

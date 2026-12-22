@@ -1,0 +1,17 @@
+\begin{tabular}{llccccr}
+\toprule
+ & Model & Bias & RMSE & CRPS & SCRPS & ESS \\
+\midrule
+Reference & IFS & $-$0.0010 & 1.3116 & 1.0189 & -- & 1 \\
+ & Persistence & $-$0.0001 & 1.2915 & 0.9474 & -- & 1 \\
+ & PeEn & $-$0.0001 & 1.3315 & 0.8196 & -- & 3 \\
+\midrule
+Analog & AnEn & $-$0.1014 & 0.9777 & 0.5267 & 1.0037 & 50 \\
+ & AnEn-FS & $-$0.0543 & 0.9578 & 0.5124 & 0.9902 & 100 \\
+ & Deep Analog & $-$0.0244 & 0.9807 & 0.5278 & 1.0106 & 500 \\
+\midrule
+A2E & A2E ($T = 3$) & $-$0.0299 & 0.9503 & 0.5059 & 0.9824 & 3724 \\
+ & A2E & $-$0.0244 & 0.9485 & 0.5047 & 0.9809 & 3813 \\
+ & CA2E & $-$0.0243 & \textbf{0.9264} & \textbf{0.4918} & \textbf{0.9649} & 2785 \\
+\bottomrule
+\end{tabular}

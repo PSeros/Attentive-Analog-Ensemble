@@ -1,0 +1,53 @@
+{
+  "model_type": "A2E",
+  "stations": [
+    "01766",
+    "01975",
+    "03534",
+    "03668",
+    "05877",
+    "06211",
+    "07369",
+    "07410"
+  ],
+  "search_keys": [
+    "window",
+    "d_model"
+  ],
+  "model": {
+    "similarity_metric": "cosine_similarity",
+    "d_model": 64,
+    "n_blocks": 5,
+    "seq_len": 6,
+    "lookback": 17520,
+    "foresight": 1,
+    "time_to_target": 2,
+    "dropout": 0.3,
+    "g_param": "log_tau",
+    "input_noise": 0.0,
+    "predictor_dropout": 0.0,
+    "key_dropout": 0.0
+  },
+  "training": {
+    "batch_size": 256,
+    "learning_rate": 0.001,
+    "epochs": 100,
+    "patience": 15,
+    "min_delta": 0.0001,
+    "decay_start": 5,
+    "decay_rate": 0.01,
+    "key_stride": 1,
+    "sites_per_step": 1,
+    "jit_compile": "auto",
+    "steps_per_execution": 1,
+    "weight_decay": 0.1
+  },
+  "ks": [
+    "100",
+    "500",
+    "all"
+  ],
+  "validation_start": "2023-01-01 00:00:00+00:00",
+  "test_start": "2024-01-01 00:00:00+00:00",
+  "insample_start": "2022-01-01"
+}

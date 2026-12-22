@@ -5,8 +5,11 @@ experiments/data/dwd_ifs/
 # rsync between laptop and server (local helper and its server settings)
 /sync.sh
 /.env
-# Results of the DWD/IFS experiments and logs (fetched from the server with sync.sh)
+/.sync/
+# Results of the DWD/IFS experiments and logs (fetched from the server with sync.sh). The summaries in evaluation/
+# and speed/ are tracked. The trained models are published with the release of the paper tag, the per-sample files
+# contain the observations and can be recomputed with the evaluation scripts.
 experiments/dwd_ifs/Trained_Models/
-experiments/dwd_ifs/evaluation/
-experiments/dwd_ifs/speed/
+experiments/dwd_ifs/evaluation/**/per_sample/
+experiments/dwd_ifs/evaluation/*.lock
 /logs/
