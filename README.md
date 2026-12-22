@@ -49,7 +49,7 @@ The query embedding attends to historical forecast embeddings. The resulting wei
 
 The base model for single-location probabilistic forecasting. It uses a Siamese encoder and a differentiable cross-attention retrieval layer.
 
-A2E and CA2E are trained with "encode once, query many": every training step encodes whole series once and takes the archive keys of each sample as rows of these shared embeddings. With the receptive field of the encoder equal to `seq_len`, every key equals the embedding of its archive window encoded on its own. Queries are encoded from their own windows. For cosine similarity, Pearson correlation and the scaled dot product, the logits of each query are computed against the whole encoded series and the archive windows of the query are gathered from them. `key_stride = n` uses every n-th archive window as key (default 1: all).
+A2E, CA2E and SA2E are trained with "encode once, query many": every training step encodes whole series once and takes the archive keys of each sample as rows of these shared embeddings. With the receptive field of the encoder equal to `seq_len`, every key equals the embedding of its archive window encoded on its own. Queries are encoded from their own windows. For cosine similarity, Pearson correlation and the scaled dot product, the logits of each query are computed against the whole encoded series and the archive windows of the query are gathered from them. `key_stride = n` uses every n-th archive window as key (default 1: all).
 
 ### CA2E
 
@@ -132,7 +132,7 @@ The cross-attention layer supports multiple similarity metrics, including cosine
 
 ### `pipeline/`
 
-Builds training datasets and preprocessing workflows for the supported model types. The pipeline layer handles train/test splitting, normalization, and model-specific data preparation. The normalization statistics are computed from the time steps before the validation period. A2E and CA2E steps hold whole series and the indices of `batch_size` samples into them (CA2E: the series of `sites_per_step` locations per step); SA2E and MiniA2E samples carry their own sliding windows.
+Builds training datasets and preprocessing workflows for the supported model types. The pipeline layer handles train/test splitting, normalization, and model-specific data preparation. The normalization statistics are computed from the time steps before the validation period. A2E, CA2E and SA2E steps hold whole series and the indices of `batch_size` samples into them (CA2E: the series of `sites_per_step` locations per step; SA2E: one series with the forecasts of the location and its neighbours); MiniA2E samples carry their own sliding windows.
 
 ### `io/`
 
@@ -228,9 +228,9 @@ This repository uses [Weather data by Open-Meteo.com](https://open-meteo.com/).
 
 `experiments/dwd_ifs/` trains and evaluates the models on a dataset of DWD station observations and ECMWF IFS HRES forecasts. The dataset file is written by the a2e-data project (`scripts/a2e_export.py`) and is read from `experiments/data/dwd_ifs/dwd_ifs_hres.npz` (git ignores this folder) or from the path in `A2E_DWD_IFS_FILE`.
 
-- **Observations:** 10 m wind speed at DWD stations, 10-minute mean `FF_10` at the full hour, 2017–2025. Missing values are NaN and are masked (see *Missing values*).
+- **Observations:** 10 m wind speed at 69 DWD stations, 10-minute mean `FF_10` at the full hour, 2017–2024. Missing values are NaN and are masked (see *Missing values*).
 - **Forecasts:** IFS HRES from the Open-Meteo Historical Forecast API at the nearest grid point, 16 variables: wind speed and u/v components at 10 m and 100 m, gusts, 2 m temperature and dew point, mean sea level pressure, cloud cover (total, low, mid, high), precipitation and shortwave radiation.
-- **Periods of the target times:** 2017–2018 only serve as archive (`lookback`, two years), training 2019–2023, validation 2024 (early stopping and checkpoint), test 2025 (evaluation only). Training uses only the data before the test period. In the evaluation, the archive holds all windows before the test period.
+- **Periods of the target times:** 2017–2018 only serve as archive (`lookback`, two years), training 2019–2022, validation 2023 (early stopping and checkpoint), test 2024 (evaluation only). Training uses only the data before the test period. In the evaluation, the archive of each test query holds all windows whose value is known at its issue time (rolling archive).
 
 `StationData` (`experiments/dwd_ifs/data.py`) returns the inputs for a model config, so the scripts contain no data preparation:
 
@@ -246,9 +246,9 @@ features, targets, validation_fraction = data.training_inputs(config, stations) 
 Model configuration and training settings (batch size, learning rate, `sites_per_step`, XLA, ...) are set in `experiments/dwd_ifs/settings.py`. Every setting can be overridden on the command line; runs with `--tag` are written to `Trained_Models/<model type>/<tag>/` and leave the default models untouched.
 
 ```bash
-bash experiments/dwd_ifs/run_training.sh                                   # A2E, CA2E: training and evaluation
-.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 00298              # A2E for these stations
-.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00282 --batch-size 256 --learning-rate 2e-4 --tag b256
+bash experiments/dwd_ifs/run_training.sh                                   # all methods: training and evaluation
+.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00298 00342              # A2E for these stations
+.venv/bin/python -m experiments.dwd_ifs.A2E_Train 00298 --batch-size 256 --learning-rate 2e-4 --tag b256
 .venv/bin/python -m experiments.dwd_ifs.CA2E_Train                         # CA2E, all stations of the dataset
 .venv/bin/python -m experiments.dwd_ifs.a2e_metrics                        # test period: A2E and the raw IFS wind speed
 .venv/bin/python -m experiments.dwd_ifs.ca2e_metrics                       # test period: CA2E and the raw IFS wind speed
