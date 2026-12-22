@@ -1,45 +1,47 @@
 #!/usr/bin/env bash
 # Training of Deep Analog (Hu et al. 2023) on the DWD/IFS dataset with the DeepAnalogs package
-# (https://github.com/uga-gaim/DeepAnalog): hyperparameter tuning on one station, selection on the validation period
-# 2024, then one model per station with the selected hyperparameters, embeddings and evaluation on the test period.
-# Contexts, grid, tuning stations and periods: experiments/dwd_ifs/deepanalog/prepare_data.py. CONTEXT is T3 (window
-# t ± 1, as AnEn) or T75 (x_{t-73} ... x_{t+1}); default T3.
+# (https://github.com/uga-gaim/DeepAnalog): hyperparameter tuning (window T3/T5/T7 x model dimension 10/20) on the
+# 8 stations of the A2E hyperparameter searches, selection on the validation period 2023, then one model per station
+# with the selected hyperparameters, embeddings and evaluation on the test period. Windows, grid, tuning stations,
+# periods and scaling: experiments/dwd_ifs/deepanalog/prepare_data.py.
 #
 # Usage, in a terminal on the server (from any directory; runs in the repository root):
 #   bash experiments/dwd_ifs/run_deepanalog.sh setup [cpu]        PyTorch environment .venv-deepanalog (once; cpu: CPU
 #                                                                 build of PyTorch)
-#   bash experiments/dwd_ifs/run_deepanalog.sh prepare [CONTEXT]  input files and configurations (again); not while
-#                                                                 training runs read the input files
-#   bash experiments/dwd_ifs/run_deepanalog.sh smoke [CONTEXT]    first station, 1 epoch, 2 % of the triplets: check,
-#                                                                 timing, memory
-#   bash experiments/dwd_ifs/run_deepanalog.sh tune [CONTEXT]     tuning runs: model dimension 10, 20, 64 on 00282
-#   bash experiments/dwd_ifs/run_deepanalog.sh select [CONTEXT]   validation scores, selected hyperparameters
-#   bash experiments/dwd_ifs/run_deepanalog.sh final [CONTEXT] [STATION ...]
+#   bash experiments/dwd_ifs/run_deepanalog.sh prepare            input files, scaling and configurations (again); not
+#                                                                 while training runs read the input files
+#   bash experiments/dwd_ifs/run_deepanalog.sh smoke [WINDOW]     first tuning station, 1 epoch, 2 % of the triplets:
+#                                                                 check, timing, memory (WINDOW T3, T5, T7; default T7)
+#   bash experiments/dwd_ifs/run_deepanalog.sh tune               tuning runs: 6 configurations x 8 stations
+#   bash experiments/dwd_ifs/run_deepanalog.sh select             validation scores, selected hyperparameters
+#   bash experiments/dwd_ifs/run_deepanalog.sh final [STATION ...]
 #                                                                 selected configuration on all (or these) stations;
-#                                                                 the tuning station is already trained
-#   bash experiments/dwd_ifs/run_deepanalog.sh embed [CONTEXT] [STATION ...]
+#                                                                 the tuning stations are already trained
+#   bash experiments/dwd_ifs/run_deepanalog.sh embed [STATION ...]
 #                                                                 embeddings of the final models
-#   bash experiments/dwd_ifs/run_deepanalog.sh metrics [CONTEXT] [STATION ...]
-#                                                                 evaluation on 2025 (TensorFlow environment .venv),
-#                                                                 Model DeepAnalog_<CONTEXT> in metrics_evaluation.csv
-#   bash experiments/dwd_ifs/run_deepanalog.sh all [CONTEXT]      tune, select, final, embed, metrics
+#   bash experiments/dwd_ifs/run_deepanalog.sh metrics [STATION ...]
+#                                                                 evaluation on 2024 (TensorFlow environment .venv)
+#                                                                 with k selected per station on 2023 and with k = 500:
+#                                                                 Models DeepAnalog_kstation and DeepAnalog_k500 in
+#                                                                 metrics_evaluation.csv
+#   bash experiments/dwd_ifs/run_deepanalog.sh all                tune, select, final, embed, metrics
 #
 # Environment variables:
-#   JOBS=4               training runs in parallel (default 1); with JOBS > 1 the output goes only to the logs
-#   THREADS=8            CPU threads per run (OMP_NUM_THREADS; default: cores / JOBS)
+#   JOBS=8               training runs in parallel (default 8); with JOBS > 1 the output goes only to the logs
+#   THREADS=2            CPU threads per run (OMP_NUM_THREADS; default: cores / JOBS)
 #   MEMORY_MAX=16G       memory limit per run (systemd user unit without swap); prints the memory peak
 #   KEEP_INTERMEDIATE=1  keep the triplet and sorting pickles of finished runs (T3: about 4 GB per run)
-# Memory per run: the sorted reverse analogs take about 3 GB for T3 and 12 GB for T75 (printed by prepare), held
-# twice while the sorting processes are collected. Check the peak with `MEMORY_MAX=16G ... smoke` before choosing JOBS.
+# Memory per run: the sorted reverse analogs take about 3 GB for T3 and 3.5 GB for T7 (printed by prepare), held
+# twice while the sorting processes are collected. Check the peak with `MEMORY_MAX=16G ... smoke T7` before the tuning.
 #
-# Output per run (dwd_ifs/Trained_Models/DeepAnalog/<context>/<configuration>/<station>, .../<context>/Smoke):
+# Output per run (dwd_ifs/Trained_Models/DeepAnalog/<configuration>/<station>, .../DeepAnalog/Smoke/<window>):
 #   config.yaml                written by prepare_data.py
-#   embedding_epoch-XXXXX.pt   TorchScript model after each epoch
+#   embedding_epoch-XXXXX.pt   TorchScript model after each epoch (with the scaler of the training period)
 #   losses.pkl                 training and validation loss per epoch
 #   complete                   marker of a finished run; runs with this file are skipped
 #   embeddings.npz             embeddings of all windows (embed)
-# Logs: logs/dwd_ifs_deepanalog/<context>_<configuration>_<station>.log. Failed runs are listed at the end; the other
-# runs continue.
+# Logs: logs/dwd_ifs_deepanalog/<configuration>_<station>.log. Failed runs are listed at the end; the other runs
+# continue.
 set -euo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -50,10 +52,11 @@ TF_PY=".venv/bin/python"
 MODULE="experiments.dwd_ifs.deepanalog"
 REQUIREMENTS="experiments/dwd_ifs/deepanalog/requirements.txt"
 MODEL_DIR="experiments/dwd_ifs/Trained_Models/DeepAnalog"
+SCALER_FILE="experiments/data/dwd_ifs/deepanalog/scaler.npz"
 LOG_DIR="logs/dwd_ifs_deepanalog"
-JOBS="${JOBS:-1}"
+JOBS="${JOBS:-8}"
 THREADS="${THREADS:-$(( $(nproc) / JOBS > 0 ? $(nproc) / JOBS : 1 ))}"
-export PYTHONUNBUFFERED=1 OMP_NUM_THREADS="$THREADS" VENV MODEL_DIR LOG_DIR JOBS
+export PYTHONUNBUFFERED=1 OMP_NUM_THREADS="$THREADS" VENV PY MODULE MODEL_DIR LOG_DIR JOBS
 
 setup() {
   [[ -x "$PY" ]] || uv venv "$VENV" --python 3.11
@@ -71,9 +74,9 @@ require_env() {
   fi
 }
 
-check_context() {
-  if [[ ! "$1" =~ ^T(3|75)$ ]]; then
-    echo "Unknown context '$1' (T3 or T75)." >&2
+check_window() {
+  if [[ ! "$1" =~ ^T(3|5|7)$ ]]; then
+    echo "Unknown window '$1' (T3, T5 or T7)." >&2
     exit 1
   fi
 }
@@ -89,7 +92,7 @@ train_run() {  # $1 = run directory with config.yaml (relative to the repository
   fi
   start=$(date +%s)
   echo "$(date '+%F %T')  start $name  (log: $log)"
-  cmd=("$(pwd)/$VENV/bin/deep_analogs_train" "$out/config.yaml")
+  cmd=("$(pwd)/$PY" -m "$MODULE.train" "$out/config.yaml")
   if [[ -n "${MEMORY_MAX:-}" ]]; then
     cmd=(systemd-run --user --wait --pipe --same-dir -E PYTHONUNBUFFERED=1 -E OMP_NUM_THREADS="$OMP_NUM_THREADS"
          -p MemoryMax="$MEMORY_MAX" -p MemorySwapMax=0 "${cmd[@]}")
@@ -132,25 +135,25 @@ train_all() {  # run directories as arguments
 
 tune() {
   local runs
-  mapfile -t runs < <("$PY" -m "$MODULE.prepare_data" "$CONTEXT" --list tuning)
+  mapfile -t runs < <("$PY" -m "$MODULE.prepare_data" --list tuning)
   (( ${#runs[@]} )) || exit 1
   train_all "${runs[@]}"
 }
 
 select_hyperparameters() {
-  "$PY" -m "$MODULE.tuning" "$CONTEXT"
+  "$PY" -m "$MODULE.tuning"
 }
 
 final() {  # station IDs as arguments (default all)
   local runs
-  "$PY" -m "$MODULE.prepare_data" "$CONTEXT" --configs-only
-  mapfile -t runs < <("$PY" -m "$MODULE.prepare_data" "$CONTEXT" --list final "$@")
+  "$PY" -m "$MODULE.prepare_data" --configs-only
+  mapfile -t runs < <("$PY" -m "$MODULE.prepare_data" --list final "$@")
   (( ${#runs[@]} )) || exit 1
   train_all "${runs[@]}"
 }
 
 embed() {
-  "$PY" -m "$MODULE.embed" "$CONTEXT" "$@"
+  "$PY" -m "$MODULE.embed" "$@"
 }
 
 metrics() {
@@ -158,63 +161,63 @@ metrics() {
     echo "No TensorFlow environment at $TF_PY (repository root: $(pwd))." >&2
     exit 1
   fi
-  "$TF_PY" -m experiments.dwd_ifs.deepanalog_metrics "$CONTEXT" "$@"
+  "$TF_PY" -m experiments.dwd_ifs.deepanalog_metrics --k station "$@"
+  "$TF_PY" -m experiments.dwd_ifs.deepanalog_metrics "$@"
 }
 
 COMMAND="${1:-}"
-CONTEXT="${2:-T3}"
 case "$COMMAND" in
   setup) setup "${2:-}"; exit 0 ;;
   prepare|smoke|tune|select|final|embed|metrics|all) ;;
-  *) sed -n '2,42p' "$SCRIPT"; exit 1 ;;
+  *) sed -n '2,45p' "$SCRIPT"; exit 1 ;;
 esac
-check_context "$CONTEXT"
-STATIONS=("${@:3}")
+ARGS=("${@:2}")
 if [[ "$COMMAND" == metrics ]]; then
-  metrics "${STATIONS[@]}"
+  metrics "${ARGS[@]}"
   exit 0
 fi
 require_env
 mkdir -p "$LOG_DIR"
 if [[ "$COMMAND" == prepare ]]; then
-  "$PY" -m "$MODULE.prepare_data" "$CONTEXT"
+  "$PY" -m "$MODULE.prepare_data"
   exit 0
 fi
-CONTEXT_DIR="$MODEL_DIR/$CONTEXT"
-[[ -f "$CONTEXT_DIR/Smoke/config.yaml" ]] || "$PY" -m "$MODULE.prepare_data" "$CONTEXT"
+[[ -f "$MODEL_DIR/Smoke/T7/config.yaml" && -f "$SCALER_FILE" ]] || "$PY" -m "$MODULE.prepare_data"
 
 case "$COMMAND" in
   smoke)
-    rm -f "$CONTEXT_DIR/Smoke/complete"
-    JOBS=1 train_run "$CONTEXT_DIR/Smoke"
+    WINDOW="${2:-T7}"
+    check_window "$WINDOW"
+    rm -f "$MODEL_DIR/Smoke/$WINDOW/complete"
+    JOBS=1 train_run "$MODEL_DIR/Smoke/$WINDOW"
     ;;
   tune)
     tune
-    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh select $CONTEXT"
+    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh select"
     ;;
   select)
     select_hyperparameters
-    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh final $CONTEXT"
+    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh final"
     ;;
   final)
-    final "${STATIONS[@]}"
-    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh embed $CONTEXT"
+    final "${ARGS[@]}"
+    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh embed"
     ;;
   embed)
-    embed "${STATIONS[@]}"
-    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh metrics $CONTEXT"
+    embed "${ARGS[@]}"
+    echo "Next: bash experiments/dwd_ifs/run_deepanalog.sh metrics"
     ;;
   all)
-    echo "$(date '+%F %T')  ===== tune $CONTEXT"
+    echo "$(date '+%F %T')  ===== tune"
     tune
-    echo "$(date '+%F %T')  ===== select $CONTEXT"
+    echo "$(date '+%F %T')  ===== select"
     select_hyperparameters
-    echo "$(date '+%F %T')  ===== final $CONTEXT"
+    echo "$(date '+%F %T')  ===== final"
     final
-    echo "$(date '+%F %T')  ===== embed $CONTEXT"
+    echo "$(date '+%F %T')  ===== embed"
     embed
-    echo "$(date '+%F %T')  ===== metrics $CONTEXT"
+    echo "$(date '+%F %T')  ===== metrics"
     metrics
-    echo "$(date '+%F %T')  ===== all steps of $CONTEXT done."
+    echo "$(date '+%F %T')  ===== all steps done."
     ;;
 esac
