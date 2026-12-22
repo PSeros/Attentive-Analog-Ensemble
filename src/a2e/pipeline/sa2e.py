@@ -1,27 +1,25 @@
-from a2e.pipeline.base import *
+from a2e.pipeline.a2e import *
 
-class SA2EPipeline(BaseTrainingPipeline):
+
+class SA2EPipeline(A2EPipeline):
     def __init__(self, *args, **kwargs):
         """
-        Specialised TrainingPipeline used to supply a dataset for training SA2E.
+        Training data of SA2E: one series with the forecasts of the location and its d_loc - 1 neighbours and the
+        values of the location itself. Steps, samples and split as in A2EPipeline; x_s has the shape
+        (1, time, d_loc, d_vars). A row counts as complete only if the forecasts of all locations are complete
+        (spatial encoder).
 
         Args:
-            forecasts (np.ndarray): Historical forecast data.
-            observations (np.ndarray): Historical observation data.
-            config (ModelConfig): model configuration.
-            test_size (int): Fraction of data to use for testing
+            forecasts: Historical forecast data (time, d_loc, d_vars)
+            observations: Historical observation data of the location (time, 1)
+            config: model configuration
+            test_size: Fraction of the samples used for testing
         """
         super().__init__(*args, **kwargs)
-        self.num_samples = int(self.num_timesteps - self.config.lookback - self.config.time_to_target)
-        self.test_size = int(tf.math.ceil(self.num_samples * self.test_size_fraction))
-        self.train_size = int(self.num_samples - self.test_size)
-
-        self._validate_inputs()
-        self._prepare_dataset()
 
     def _validate_inputs(self):
         """SA2E specific assertions"""
-        super()._validate_inputs()
+        BaseTrainingPipeline._validate_inputs(self)
         tf.debugging.assert_equal(
             tf.rank(self.forecasts),
             3,
@@ -37,23 +35,3 @@ class SA2EPipeline(BaseTrainingPipeline):
             self.config.d_loc,
             message="Second dimension of forecasts must match number of d_loc"
         )
-
-    def _extract_sample(self, f_data, a_data, i):
-        """
-        Sliding window sample i for training SA2E: inputs (X_t, X_h, Y_h, m_h), target y_t.
-        A row counts as complete only if the features of all locations are complete (spatial encoder).
-        """
-        i = tf.cast(i, tf.int32)
-        # Archive: the forecasts are shifted by `foresight` against the values, so that the window ending in
-        # row r carries a_data[r - foresight], the value at its target time (same convention as y_t below).
-        fs = self.config.foresight
-        X_h = f_data[i + fs: i + self.config.lookback + fs]
-        Y_h = a_data[i: i + self.config.lookback]
-
-        start = i + self.config.lookback + self.config.time_to_target - self.config.seq_len
-        end = i + self.config.lookback + self.config.time_to_target
-        X_t = f_data[start + 1: end + 1]
-
-        y_t = a_data[end - self.config.foresight]
-        m_h = self._archive_mask(i)  # usable archive windows (missing values)
-        return (X_t, X_h, Y_h, m_h), y_t

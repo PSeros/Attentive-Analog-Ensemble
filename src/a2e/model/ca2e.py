@@ -16,6 +16,9 @@ class CA2E(A2E):
             key_stride: int = 1,
             dropout: float = 0,
             g_param: str = "g",
+            input_noise: float = 0,
+            predictor_dropout: float = 0,
+            key_dropout: float = 0,
             name="CA2E",
             *args,
             **kwargs
@@ -36,6 +39,9 @@ class CA2E(A2E):
             key_stride=key_stride,
             dropout=dropout,
             g_param=g_param,
+            input_noise=input_noise,
+            predictor_dropout=predictor_dropout,
+            key_dropout=key_dropout,
             name=name,
             *args,
             **kwargs

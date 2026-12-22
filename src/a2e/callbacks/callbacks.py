@@ -142,7 +142,7 @@ class TrainingMonitor(Callback):
 
     def probe(self):
         """Gradient and weight share outside the top-k on the probe batch."""
-        if hasattr(self.model, "attention_logits"):                     # A2E, CA2E
+        if hasattr(self.model, "attention_logits"):                     # A2E, CA2E, SA2E
             s, y_h, m_h = self.model.attention_logits(self.probe_inputs)
         else:
             z_c, z_h, y_h, m_h = self.model.encode(self.probe_inputs)

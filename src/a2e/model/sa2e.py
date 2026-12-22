@@ -1,9 +1,10 @@
 import tensorflow as tf
-from a2e.layer.spatial_encoder import  SpatialEncoder
-from a2e.layer.cross_attention import CrossAttention, align_archive_mask
+from a2e.model.a2e import A2E
+from a2e.layer.spatial_encoder import SpatialEncoder
+
 
 @tf.keras.utils.register_keras_serializable(package="A2E")
-class SA2E(tf.keras.Model):
+class SA2E(A2E):
     def __init__(
             self,
             seq_len: int,
@@ -13,117 +14,76 @@ class SA2E(tf.keras.Model):
             n_blocks: int,
             similarity_metric: str,
             k: int = False,
+            key_stride: int = 1,
             locations_kernel_size: int = 3,
             dropout: float = 0,
             g_param: str = "g",
+            input_noise: float = 0,
+            predictor_dropout: float = 0,
+            key_dropout: float = 0,
             name="SA2E",
             *args,
             **kwargs
     ):
-        super().__init__(name=name, *args, **kwargs)
-        self.seq_len = seq_len
-        self.lookback = lookback
-        self.d_model = d_model
+        """
+        Spatial A2E: the encoder reads the forecasts of the location and its d_loc - 1 neighbours (SpatialEncoder:
+        convolutions over time and locations, mean over the locations). Training as in A2E ("encode once, query
+        many"): every step encodes the whole series of all d_loc locations once, the keys of a sample are rows of
+        these embeddings. The archive values are those of the location itself.
+        """
+        # read by _make_encoder in A2E.__init__
         self.d_loc = d_loc
-        self.n_blocks = n_blocks
-        self.similarity_metric = similarity_metric
-        self.k = k
         self.locations_kernel_size = locations_kernel_size
-        self.dropout = dropout
-        self.g_param = g_param
-
-        # Encoder
-        self.encoder = SpatialEncoder(
-            d_model=d_model,
+        super().__init__(
             seq_len=seq_len,
-            d_loc=d_loc,
+            lookback=lookback,
+            d_model=d_model,
             n_blocks=n_blocks,
+            similarity_metric=similarity_metric,
+            k=k,
+            key_stride=key_stride,
             dropout=dropout,
-            locations_kernel_size=locations_kernel_size,
-            max_locations=None,  # No conditional encoding for SA2E
+            g_param=g_param,
+            input_noise=input_noise,
+            predictor_dropout=predictor_dropout,
+            key_dropout=key_dropout,
+            name=name,
+            *args,
+            **kwargs
+        )
+
+    def _make_encoder(self):
+        """Spatial encoder over the location and its neighbours, without location embeddings"""
+        return SpatialEncoder(
+            d_model=self.d_model,
+            seq_len=self.seq_len,
+            d_loc=self.d_loc,
+            n_blocks=self.n_blocks,
+            dropout=self.dropout,
+            locations_kernel_size=self.locations_kernel_size,
+            max_locations=None,
             name="encoder"
         )
 
-        # Cross-Attention (g_zero_init is only applied for ["cosine_similarity", "pearson_correlation"])
-        self.cross_attention = CrossAttention(similarity_metric, g_zero_init=lookback-seq_len+1, g_param=g_param,
-                                              name="cross_attention")
-
-    def encode(self, inputs, training=None):
-        """
-        Embeddings of the current and the historical windows and the aligned archive values.
-
-        :param inputs: (x_c, x_h, y_h) or (x_c, x_h, y_h, m_h) as in `call`
-        :return: z_c (batch, 1, d_model), z_h (batch, new_lookback, d_model), y_h (batch, new_lookback),
-            m_h (batch, new_lookback) bool or None
-        """
-        x_c, x_h, y_h = inputs[:3]
-        m_h = inputs[3] if len(inputs) > 3 else None
-
-        # Encode both current and historical data with siamese encoder
-        z_c = self.encoder(x_c, training=training)  # shape (batch, seq_len, d_model)
-        z_h = self.encoder(x_h, training=training)  # shape (batch, lookback, d_model)
-
-        # Align y_h (remove padded region)
-        y_h = y_h[:, self.seq_len - 1:, 0]          # shape (batch, new_lookback)
-        m_h = align_archive_mask(m_h, self.seq_len)  # shape (batch, new_lookback) or None
-        return z_c, z_h, y_h, m_h
-
     def call(self, inputs, training=None) -> tf.Tensor:
         """
-        :param inputs:
-            - [0] x_c: Tensor with current forecasts  (batch, seq_len, locations,  d_vars)
-            - [1] x_h: Tensor with historical forecasts (batch, lookback, locations, d_vars)
-            - [2] y_h: Tensor with historical observations (batch, lookback, 1)
-            - [3] m_h (optional): Archive mask (batch, lookback), False for archive windows with missing values
-        :param training: Enables dropout. Keras 3 fit() passes training=True only if call() accepts it.
-        :return: Tensor for aligned-output:
-            - [:, :, 0] Y_h: Tensor with historical observations (batch, lookback)
-            - [:, :, 1] W_h: Tensor with historical weights (batch, lookback)
+        :param inputs: as in A2E, with the forecasts of all locations in the series:
+            - [0] idx (queries, 3), [2] y_s (series, time, 1), [3] m_s (series, time), see A2E.call
+            - [1] x_s: Forecast series (series, time, d_loc, d_vars), the location itself first
+        :param training: Enables dropout.
+        :return: Tensor for aligned-output (see A2E)
         """
-        z_c, z_h, y_h, m_h = self.encode(inputs, training=training)
-
-        # Cross-Attention -> Attention Weights, Values | both with shape (batch, new_lookback) or (batch, k)
-        y_h, w_h = self.cross_attention(query=z_c, keys=z_h, values=y_h, k=self.k, key_mask=m_h)
-
-        # Merge Outputs -> shape (batch, lookback, 2) or (batch, k, 2)
-        y_h = tf.expand_dims(y_h, axis=-1)          # shape (batch, None, 1)
-        w_h = tf.expand_dims(w_h, axis=-1)          # shape (batch, None, 1)
-        merged = tf.concat([y_h, w_h], axis=-1)
-        return merged
+        return super().call(inputs, training=training)
 
     def get_config(self):
-        """Extract A2E model configuration"""
+        """Extract SA2E model configuration"""
         config = super().get_config()
         config.update({
-            'seq_len': self.seq_len,
-            'lookback': self.lookback,
-            'd_model': self.d_model,
             'd_loc': self.d_loc,
-            'n_blocks': self.n_blocks,
-            'similarity_metric': self.similarity_metric,
-            'k': self.k,
             'locations_kernel_size': self.locations_kernel_size,
-            'dropout': self.dropout,
-            'g_param': self.g_param,
         })
         return config
 
-    @classmethod
-    def from_config(cls, config):
-        """Create A2E instance from config"""
-        return cls(**config)
-
-    def compute_output_shape(self, input_shape):
-        batch = input_shape[1][0]
-        output_steps = self.k if self.k else self.lookback - self.seq_len + 1
-        return (batch, output_steps, 2)
-
-    def build(self, input_shape):
-        _, self.lookback, d_loc, d_vars = input_shape[1]
-
-        self.call([
-            tf.zeros((1, self.seq_len, d_loc, d_vars)),
-            tf.zeros((1, self.lookback, d_loc, d_vars)),
-            tf.zeros((1, self.lookback, 1)),
-        ])
-        super().build(input_shape)
+    def _example_inputs(self, d_vars):
+        idx, x_s, y_s, m_s = super()._example_inputs(d_vars)
+        return [idx, tf.zeros((1, self.lookback, self.d_loc, d_vars)), y_s, m_s]

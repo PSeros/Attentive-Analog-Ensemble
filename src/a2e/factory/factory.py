@@ -47,11 +47,11 @@ INPUT_SHAPE_CONFIGS: Dict[str, Callable[[ModelConfig], List[tuple]]] = {
         (None,),                                      # location of each series
     ],
     "SA2E": lambda cfg: [
-        (None, cfg.seq_len, cfg.d_loc, cfg.d_vars),   # current forecasts
-        (None, cfg.lookback, cfg.d_loc, cfg.d_vars),  # historical forecasts
-        (None, cfg.lookback, 1),                      # historical observations
-        (None, cfg.lookback),                         # archive mask
-    ]
+        (None, 3),                                    # query indices [series, query step, oldest key step]
+        (None, None, cfg.d_loc, cfg.d_vars),          # forecast series of the location and its neighbours
+        (None, None, 1),                              # archive value of the window ending in each row
+        (None, None),                                 # archive mask of the window ending in each row
+    ],
 }
 
 class Factory:

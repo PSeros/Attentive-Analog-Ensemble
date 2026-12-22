@@ -550,6 +550,9 @@ class Api:
             record["initial_learning_rate"] = float(learning_rates[0])
         if self.model is not None and self.model.optimizer is not None:
             record["optimizer"] = type(self.model.optimizer).__name__
+            weight_decay = getattr(self.model.optimizer, "weight_decay", None)
+            if weight_decay is not None:
+                record["weight_decay"] = float(weight_decay)
         return record
 
     @staticmethod

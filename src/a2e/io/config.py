@@ -35,8 +35,14 @@ class ModelConfig:
     # or "log_tau" (similarity / exp(w), w = log τ)
     g_param: str = "g"
 
-    # A2E and CA2E: every n-th archive window of a sample as key (None or 1: all windows)
+    # A2E, CA2E and SA2E: every n-th archive window of a sample as key (None or 1: all windows)
     key_stride: Optional[int] = None
+
+    # A2E, CA2E and SA2E: regularization of the training steps only (0: off; inference, validation loss and embeddings are
+    # unchanged), see A2E.attention_logits. Configs without these fields load with 0 (models up to T6_n5_d64).
+    input_noise: float = 0          # standard deviation of Gaussian noise on the normalized forecasts
+    predictor_dropout: float = 0    # probability to drop a whole forecast variable of a series in a step
+    key_dropout: float = 0          # probability to mask an archive window of a query in a step
 
     # CA2E specific parameters
     max_locations: Optional[int] = None

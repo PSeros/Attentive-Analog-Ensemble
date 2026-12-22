@@ -17,6 +17,9 @@ class A2E(tf.keras.Model):
             key_stride: int = 1,
             dropout: float = 0,
             g_param: str = "g",
+            input_noise: float = 0,
+            predictor_dropout: float = 0,
+            key_dropout: float = 0,
             name="A2E",
             *args,
             **kwargs
@@ -36,6 +39,18 @@ class A2E(tf.keras.Model):
 
         key_stride = 1 uses all archive windows of a sample as keys, key_stride = n every n-th, anchored at the
         newest one.
+
+        Regularization of the training steps (training=True only, 0: off), in this order:
+        - input_noise: Gaussian noise with this standard deviation on the normalized forecasts, drawn independently
+          for the series (its keys share it, like the dropout mask) and for every query window.
+        - predictor_dropout: every forecast variable of a series is dropped (set to 0, the mean of the normalized
+          variable) with this probability, the others are scaled by 1 / (1 - p) as in Dropout. One mask per series
+          and step, shared by its keys and its queries: the similarity of a step uses the same random subset of
+          the predictors on both sides.
+        - key_dropout: every archive window of a query is masked with this probability (independently per query and
+          key), like an archive window with missing values; the softmax runs over the remaining windows.
+        With all three at 0 the model has no random state of its own and its saved files are those of earlier
+        models.
         """
         super().__init__(name=name, *args, **kwargs)
         self.seq_len = seq_len
@@ -47,24 +62,39 @@ class A2E(tf.keras.Model):
         self.key_stride = key_stride
         self.dropout = dropout
         self.g_param = g_param
+        for label, rate in (("predictor_dropout", predictor_dropout), ("key_dropout", key_dropout)):
+            if not 0 <= rate < 1:
+                raise ValueError(f"{label} must be in [0, 1), got {rate}")
+        if input_noise < 0:
+            raise ValueError(f"input_noise must be >= 0, got {input_noise}")
+        self.input_noise = float(input_noise)
+        self.predictor_dropout = float(predictor_dropout)
+        self.key_dropout = float(key_dropout)
+        # Random state of the regularization, only if one is used (seeded by tf.keras.utils.set_random_seed)
+        self._regularization_seed = (tf.keras.random.SeedGenerator(name="regularization_seed")
+                                     if input_noise or predictor_dropout or key_dropout else None)
 
         # Key offsets relative to the oldest archive window of a sample, anchored at the newest one
         n_keys = lookback - seq_len + 1
         self.key_offsets = np.arange(n_keys - 1, -1, -key_stride, dtype=np.int32)[::-1].copy()
 
         # Encoder
-        self.encoder = Encoder(
-            d_model=d_model,
-            seq_len=seq_len,
-            n_blocks=n_blocks,
-            dropout=dropout,
-            max_locations=self._max_locations(),
-            name="encoder"
-        )
+        self.encoder = self._make_encoder()
 
         # Cross-Attention (g_zero_init is only applied for ["cosine_similarity", "pearson_correlation"])
         self.cross_attention = CrossAttention(similarity_metric, g_zero_init=len(self.key_offsets), g_param=g_param,
                                               name="cross_attention")
+
+    def _make_encoder(self):
+        """Siamese encoder of the series and the query windows."""
+        return Encoder(
+            d_model=self.d_model,
+            seq_len=self.seq_len,
+            n_blocks=self.n_blocks,
+            dropout=self.dropout,
+            max_locations=self._max_locations(),
+            name="encoder"
+        )
 
     def _max_locations(self):
         """Number of location embeddings of the encoder. None: no conditional encoding (A2E)."""
@@ -91,18 +121,24 @@ class A2E(tf.keras.Model):
         idx = tf.cast(idx, tf.int32)
         series, query_steps, first_keys = idx[:, 0], idx[:, 1], idx[:, 2]
 
+        x_c = self._query_windows(x_s, series, query_steps)                   # (queries, seq_len, [locations,] d_vars)
+        if training and self._regularization_seed is not None:
+            x_s, x_c = self._perturb_inputs(x_s, x_c, series)
+
         # Every series once: encoded step j <-> window ending in row j + seq_len - 1
         z_s = self.encoder(x_s, loc=loc, training=training)                     # shape (series, steps, d_model)
 
         # Query windows separately: own dropout mask per query
-        z_c = self.encoder(self._query_windows(x_s, series, query_steps),
-                           loc=self._query_locations(loc, series), training=training)  # shape (queries, 1, d_model)
+        z_c = self.encoder(x_c, loc=self._query_locations(loc, series), training=training)  # (queries, 1, d_model)
 
         # Archive windows of every query: encoded steps first_key + key_offsets
         key_steps = first_keys[:, None] + tf.constant(self.key_offsets)        # shape (queries, n_keys)
         key_idx = tf.stack([tf.broadcast_to(series[:, None], tf.shape(key_steps)), key_steps], axis=-1)
         y_h = tf.gather_nd(y_s[:, self.seq_len - 1:, 0], key_idx)              # shape (queries, n_keys)
         m_h = tf.gather_nd(tf.cast(m_s, tf.bool)[:, self.seq_len - 1:], key_idx)
+        if training and self.key_dropout:
+            keep = tf.keras.random.uniform(tf.shape(m_h), seed=self._regularization_seed) >= self.key_dropout
+            m_h = tf.logical_and(m_h, keep)
 
         if self.similarity_metric in PAIRWISE_SIMILARITY:
             # Queries are grouped by series in blocks of equal size (see `call`)
@@ -135,8 +171,26 @@ class A2E(tf.keras.Model):
         y_h, w_h = self.cross_attention.attend(s, y_h, k=self.k, key_mask=m_h)
         return tf.stack([y_h, w_h], axis=-1)
 
+    def _perturb_inputs(self, x_s, x_c, series):
+        """
+        Training steps: input noise and predictor dropout (see __init__) on the series x_s (series, time, d_vars) and
+        the query windows x_c (queries, seq_len, d_vars) of the series `series` (queries,). With a location axis
+        (SA2E: x_s (series, time, locations, d_vars)), predictor dropout drops a variable at all locations.
+        """
+        seed = self._regularization_seed
+        if self.input_noise:
+            x_s = x_s + tf.keras.random.normal(tf.shape(x_s), stddev=self.input_noise, seed=seed)
+            x_c = x_c + tf.keras.random.normal(tf.shape(x_c), stddev=self.input_noise, seed=seed)
+        if self.predictor_dropout:
+            shape = tf.stack([tf.shape(x_s)[0]] + [1] * (len(x_s.shape) - 2) + [tf.shape(x_s)[-1]])
+            keep = tf.keras.random.uniform(shape, seed=seed) >= self.predictor_dropout   # (series, 1, [1,] d_vars)
+            scale = tf.cast(keep, x_s.dtype) / (1.0 - self.predictor_dropout)
+            x_s = x_s * scale
+            x_c = x_c * tf.gather(scale, series)
+        return x_s, x_c
+
     def _query_windows(self, x_s, series, query_steps) -> tf.Tensor:
-        """Window of every query from its series -> shape (queries, seq_len, d_vars)"""
+        """Window of every query from its series -> shape (queries, seq_len, [locations,] d_vars)"""
         steps = query_steps[:, None] + tf.range(self.seq_len)
         return tf.gather_nd(x_s, tf.stack([tf.broadcast_to(series[:, None], tf.shape(steps)), steps], axis=-1))
 
@@ -153,6 +207,9 @@ class A2E(tf.keras.Model):
             'key_stride': self.key_stride,
             'dropout': self.dropout,
             'g_param': self.g_param,
+            'input_noise': self.input_noise,
+            'predictor_dropout': self.predictor_dropout,
+            'key_dropout': self.key_dropout,
         })
         return config
 

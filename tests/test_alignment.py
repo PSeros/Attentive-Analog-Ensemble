@@ -51,10 +51,6 @@ def raw_data(n_locations=None):
     return x[..., None], x[..., None] + 0.5
 
 
-def sample(dataset, i):
-    return next(iter(dataset.skip(i).take(1)))
-
-
 class AlignmentChecks:
     """Assertions on decoded times. `fc` and `obs` are times (not values)."""
 
@@ -131,13 +127,12 @@ class TestPipelineAlignment(AlignmentChecks, unittest.TestCase):
         features, targets = a2e.io.build_features(x, y, config, target_location=0)
         self.assertEqual(tuple(targets.shape), (T_TOTAL - FORESIGHT - TIME_TO_TARGET, 1))
         pipeline = a2e.pipeline.SA2EPipeline(features, targets, config, test_size=0.3, batch_size=4)
-        dataset = pipeline._create_dataset(features, targets)
         for i in (0, pipeline.num_samples // 2, pipeline.num_samples - 1):
-            (x_t, x_h, y_h, m_h), y_t = sample(dataset, i)
+            x_t, x_h, y_h, m_h, y_t, _ = self.raw_step(pipeline, features, targets, 0, i)
             self.assertTrue(np.all(m_h), "complete data: all archive windows usable")
             # Target location 0 has no offset; the neighbours carry the same times with an offset.
-            self.check_sample(np.asarray(x_t)[:, 0], np.asarray(x_h)[:, 0], y_h, y_t)
-            np.testing.assert_array_equal(np.asarray(x_h)[:, 2] - 2 * LOC_OFFSET, np.asarray(x_h)[:, 0])
+            self.check_sample(x_t[:, 0], x_h[:, 0], y_h, y_t)
+            np.testing.assert_array_equal(x_h[:, 2] - 2 * LOC_OFFSET, x_h[:, 0])
 
 
 class TestEvaluationSplit(AlignmentChecks, unittest.TestCase):

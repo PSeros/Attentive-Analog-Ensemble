@@ -1,23 +1,26 @@
 """
-A2E and CA2E ("encode once, query many") against the computation per sample.
+A2E, CA2E and SA2E ("encode once, query many") against the computation per sample.
 
 Reference: for sample i, the archive x_h = f[i + foresight : i + foresight + lookback] and the query window ending in
 row end = i + lookback + time_to_target are encoded on their own with the layers of the model; the archive values
 y_h = o[i : i + lookback] and the archive mask archive_valid[i : i + lookback] are aligned with the keys
 ([seq_len - 1:]), then the cross-attention of the model gives values and weights. Target o[end - foresight].
 Synthetic data with missing values; conditions:
-- A2E and CA2E (several series per step) give the values, weights and targets of the reference
-  (cosine similarity via the pairwise scores, Euclidean distance via the gathered keys, key_stride > 1)
+- A2E, CA2E (several series per step) and SA2E (forecasts of the location and its neighbours, a gap of a neighbour
+  masks the windows over it) give the values, weights and targets of the reference (cosine similarity via the
+  pairwise scores, Euclidean distance via the gathered keys, key_stride > 1)
 - training steps use only the training rows and usable training samples; the test steps contain every usable test
   sample once; the number of steps per epoch
 - normalization statistics from the rows before the validation period
 - Api.train, save, load and Api.embed; the history JSON holds the training settings
+- SA2E: predictor dropout drops a variable at all locations of the series
 
 Run from the repository root:
     .venv/bin/python -m unittest tests.test_a2e -v
 """
 import os
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+os.environ["MPLBACKEND"] = "Agg"   # Api.train plots the training history: no window that blocks the tests
 import json
 import math
 import tempfile
@@ -107,14 +110,8 @@ def step(pipeline, sites, i):
                                  tf.constant(i, tf.int32))
 
 
-class TestA2E(unittest.TestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        tf.keras.utils.set_random_seed(0)
-        cls.config = make_config()
-        cls.f, cls.o = raw_data()
-        cls.pipeline, cls.model = build(cls.config, cls.f, cls.o)
+class ReferenceChecks:
+    """Comparison with the reference for models with one series (A2E, SA2E): self.pipeline, self.model."""
 
     def samples(self):
         """Usable training and test samples, among them samples with masked archive windows."""
@@ -133,6 +130,16 @@ class TestA2E(unittest.TestCase):
             np.testing.assert_allclose(output[q], expected, atol=1e-5, err_msg=f"sample {sample}")
             self.assertAlmostEqual(float(y_t[q]), target, places=5)
         return output
+
+
+class TestA2E(ReferenceChecks, unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        tf.keras.utils.set_random_seed(0)
+        cls.config = make_config()
+        cls.f, cls.o = raw_data()
+        cls.pipeline, cls.model = build(cls.config, cls.f, cls.o)
 
     def test_equals_reference(self):
         output = self.check_against_reference(self.model, self.pipeline)
@@ -311,6 +318,87 @@ class TestCA2E(unittest.TestCase):
             np.ravel(self.config.forecast_normalizer_variance))
         direct = self.model.encoder(normalized[None].astype(np.float32), loc=tf.constant([1]), training=False)[0]
         np.testing.assert_allclose(embeddings.numpy(), direct.numpy(), atol=1e-4)
+
+
+
+class TestSA2E(ReferenceChecks, unittest.TestCase):
+    d_loc = 3
+    neighbour_gap = 180  # row with a missing forecast of neighbour 2 (training period)
+
+    @classmethod
+    def make_config(cls, **kwargs):
+        return make_config("SA2E", d_loc=cls.d_loc, locations_kernel_size=3, **kwargs)
+
+    @classmethod
+    def setUpClass(cls):
+        tf.keras.utils.set_random_seed(0)
+        cls.config = cls.make_config()
+        f, o = raw_data(cls.d_loc)
+        f[cls.neighbour_gap, 2, 0] = np.nan
+        cls.f, cls.o = f, o[:, 0]  # forecasts of the location (first) and its neighbours, values of the location
+        cls.pipeline, cls.model = build(cls.config, cls.f, cls.o)
+
+    def test_equals_reference(self):
+        p = self.pipeline
+        self.assertFalse(p.archive_valid[self.neighbour_gap - FORESIGHT], "a gap of a neighbour masks the window")
+        output = self.check_against_reference(self.model, p)
+        self.assertTrue(np.any(output[:, :, 1] == 0.0), "masked archive windows must have the weight 0")
+        np.testing.assert_allclose(output[:, :, 1].sum(axis=1), 1.0, rtol=1e-5)
+
+    def test_euclidean_distance_key_stride(self):
+        pipeline, model = build(self.make_config(similarity_metric="euclidean_distance", key_stride=3), self.f, self.o)
+        offsets = np.arange(LOOKBACK - SEQ_LEN, -1, -3)[::-1]
+        np.testing.assert_array_equal(model.key_offsets, offsets)
+        self.check_against_reference(model, pipeline, key_offsets=offsets)
+
+    def test_steps(self):
+        p = self.pipeline
+        self.assertEqual(np.shape(self.config.forecast_normalizer_mean), (1, 1, D_VARS))
+        self.assertEqual(p.get_train_steps(), math.ceil(len(p.train_indices) / BATCH_SIZE))
+        for (idx, x_s, y_s, m_s), y_t in p.get_train_data().take(10):
+            self.assertEqual(tuple(x_s.shape), (1, p.train_span, self.d_loc, D_VARS))
+            self.assertTrue(set((idx[:, 2].numpy() - FORESIGHT).tolist()) <= set(p.train_indices.tolist()))
+        seen = []
+        for (idx, x_s, y_s, m_s), y_t in p.get_test_data().take(p.get_test_steps()):
+            self.assertEqual(tuple(x_s.shape), (1, T_TOTAL, self.d_loc, D_VARS))
+            seen.extend((idx[:, 2].numpy() - FORESIGHT).tolist())
+        np.testing.assert_array_equal(seen, p.test_indices)
+
+    def test_predictor_dropout(self):
+        rate = 0.4
+        model = a2e.factory.Factory(self.make_config(predictor_dropout=rate)).build_model(None, None, None)
+        x_s = tf.ones((64, 12, self.d_loc, D_VARS))
+        series = tf.constant(np.repeat(np.arange(64), 2), tf.int32)
+        x_c = tf.ones((len(series), SEQ_LEN, self.d_loc, D_VARS))
+        y_s, y_c = (x.numpy() for x in model._perturb_inputs(x_s, x_c, series))
+        # whole variables over the rows and the locations of a series, shared by its queries
+        np.testing.assert_array_equal(y_s, np.broadcast_to(y_s[:, :1, :1], y_s.shape))
+        np.testing.assert_array_equal(y_c, np.broadcast_to(y_s[series.numpy(), :1, :1], y_c.shape))
+        self.assertAlmostEqual(float(np.mean(y_s == 0)), rate, delta=0.1)
+
+    def test_train_save_load_embed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save_path = os.path.join(tmp, "sa2e.keras")
+            api = a2e.io.Api(self.make_config(seed=1))
+            model, history = api.train(
+                forecasts=self.f, observations=self.o, save_path=save_path, epochs=2, batch_size=BATCH_SIZE,
+                test_size=TEST_SIZE, optimizer=tf.keras.optimizers.AdamW(learning_rate=1e-3), loss=a2e.loss.SCRPS(),
+                metrics=[a2e.metrics.keras.CRPSMetric(), a2e.metrics.keras.ESSMetric()],
+                compile_options={"jit_compile": False})
+            self.assertEqual(len(history.history["loss"]), 2)
+            loaded = tf.keras.models.load_model(save_path, compile=False)
+            self.assertIsInstance(loaded, a2e.model.SA2E)
+            self.assertEqual((loaded.d_loc, loaded.locations_kernel_size), (self.d_loc, 3))
+            inputs, _ = step(self.pipeline, [0], self.samples()[None])
+            np.testing.assert_allclose(loaded(inputs, training=False).numpy(), model(inputs, training=False).numpy(),
+                                       atol=1e-6)
+            f = np.nan_to_num(self.f)
+            embeddings = api.embed(f, verbose=False)
+            normalized = (f - np.ravel(api.config.forecast_normalizer_mean)) / np.sqrt(
+                np.ravel(api.config.forecast_normalizer_variance))
+            direct = model.encoder(normalized[None].astype(np.float32), training=False)[0]
+            np.testing.assert_allclose(embeddings.numpy(), direct.numpy(), atol=1e-4)
+            self.assertEqual(embeddings.shape, (T_TOTAL - SEQ_LEN + 1, 4))
 
 
 if __name__ == "__main__":
